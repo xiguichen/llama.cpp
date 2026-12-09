@@ -1779,6 +1779,9 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.type_v = params.cache_type_v;
 
     cparams.moe_cache_size      = params.moe_cache_size;
+    cparams.expert_cache_slots  = params.expert_cache_slots;
+    cparams.expert_prefetch     = params.expert_prefetch;
+    cparams.expert_prefetch_cap = params.expert_prefetch_cap;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
 
     return cparams;

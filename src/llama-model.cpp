@@ -2064,7 +2064,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         // a lazy context is mapped whatever the load mode, but the memory-fit pass maps nothing
         const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc;
 
-        if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
+        // fork: resident tensors (mmap-resident load mode) get their own RAM buffers, they are not wrapped around the mapping
+        const bool is_mapped = !ctx_key.resident && (ml.use_mmap || is_lazy_mapped);
+
+        if (is_mapped && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
             GGML_ASSERT(!ml.no_alloc);
             const size_t max_size = ggml_get_max_tensor_size(ctx);
 

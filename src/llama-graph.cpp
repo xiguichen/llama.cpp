@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-expert-stream.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "llama-sampler.h"
@@ -1797,6 +1798,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     mctx             (params.mctx),
     cross            (params.cross),
     moe_cache        (params.moe_cache),
+    expert_stream    (params.expert_stream),
     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
     layer_inp_dev    (params.layer_inp_dev),
     layer_inp_src    (params.layer_inp_src),
@@ -2598,6 +2600,22 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts);
 
+    // fork: CPU expert slot cache. The experts come from the cache tensors, and the slot of each selected expert is the mm_ids
+    ggml_tensor * stream_slots = nullptr;
+    if (expert_stream != nullptr && expert_stream->has_layer(il)) {
+        GGML_ASSERT(moe_cache == nullptr && gate_up_exps == nullptr && up_exps && gate_exps && down_exps);
+        // prefetch: the router of the next expert layer reads this layer's router input, so its experts are read while this layer computes
+        if (expert_stream->prefetch_enabled() && expert_stream->has_layer(il + 1)) {
+            GGML_ASSERT(model.layers[il + 1].ffn_gate_inp != nullptr);
+            ggml_tensor * logits_next = build_lora_mm(model.layers[il + 1].ffn_gate_inp, cur); // [n_expert, n_tokens]
+            expert_stream->build_prefetch(ctx0, il + 1, logits_next, n_expert_used);
+        }
+        stream_slots = expert_stream->build_slots(ctx0, il, selected_experts);
+        up_exps   = expert_stream->up(il);
+        gate_exps = expert_stream->gate(il);
+        down_exps = expert_stream->down(il);
+    }
+
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
     if (weight_before_ffn) {
@@ -2758,7 +2776,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         return experts;
     };
 
-    ggml_tensor * experts = cache.slots == nullptr ?
+    ggml_tensor * experts = stream_slots != nullptr ?
+        build_experts(cur, selected_experts, stream_slots, false) :
+        cache.slots == nullptr ?
         build_experts(cur, selected_experts, nullptr, true) :
         moe_cache->build_experts(*this, cache, cur, selected_experts,
                 [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {

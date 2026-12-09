@@ -622,6 +622,9 @@ struct common_params {
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
 
+    int32_t expert_cache_slots = 0;     // fork: CPU expert slots per MoE layer, 0 = disabled
+    bool    expert_prefetch    = true;  // fork: prefetch the experts predicted for the next layer
+    int32_t expert_prefetch_cap = 0;    // fork: max experts queued per layer and window, 0 = default
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
 
