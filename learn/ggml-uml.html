@@ -1,0 +1,411 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ggml UML 图</title>
+<style>
+  :root {
+    --bg: #f7f8fa;
+    --card: #ffffff;
+    --text: #1d2330;
+    --muted: #5b6474;
+    --border: #d9dee7;
+    --accent: #2f6fd6;
+    --code-bg: #eef1f6;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #12151c;
+      --card: #1b202b;
+      --text: #e6e9f0;
+      --muted: #9aa4b5;
+      --border: #2e3644;
+      --accent: #7aa7f0;
+      --code-bg: #232a37;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #12151c;
+    --card: #1b202b;
+    --text: #e6e9f0;
+    --muted: #9aa4b5;
+    --border: #2e3644;
+    --accent: #7aa7f0;
+    --code-bg: #232a37;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    line-height: 1.6;
+  }
+  header, main { margin: 0 auto; padding: 0 16px; }
+  header { padding-top: 28px; }
+  h1 { font-size: 1.8rem; margin: 0 0 6px; }
+  h2 { font-size: 1.3rem; margin: 0 0 8px; color: var(--accent); }
+  p, li { color: var(--text); }
+  .lead { color: var(--muted); margin: 0 0 14px; }
+  nav { display: flex; flex-wrap: wrap; gap: 8px 14px; margin: 14px 0 22px; }
+  nav a { color: var(--accent); text-decoration: none; font-size: 0.95rem; }
+  nav a:hover { text-decoration: underline; }
+  section {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 18px 18px 14px;
+    margin: 0 0 22px;
+  }
+  .diagram {
+    overflow-x: auto;
+    margin: 12px 0;
+    text-align: center;
+  }
+  .diagram svg { max-width: 100%; height: auto; }
+  .diagram.wide { text-align: left; }
+  .diagram.wide svg { max-width: none; }
+  .diagram.err { color: #c0392b; text-align: left; white-space: pre-wrap; }
+  .note { color: var(--muted); font-size: 0.92rem; }
+  table { border-collapse: collapse; width: 100%; font-size: 0.92rem; margin: 8px 0; }
+  th, td { border: 1px solid var(--border); padding: 6px 8px; text-align: left; vertical-align: top; }
+  th { background: var(--code-bg); }
+  code { background: var(--code-bg); padding: 1px 5px; border-radius: 4px; font-size: 0.9em; }
+  ul { padding-left: 20px; margin: 6px 0; }
+  footer { margin: 0 auto; padding: 0 16px 32px; color: var(--muted); font-size: 0.85rem; }
+  @media (max-width: 600px) {
+    h1 { font-size: 1.5rem; }
+    section { padding: 14px 12px 10px; }
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>ggml UML 图</h1>
+  <p class="lead">基于仓库 <code>C:\code\llama.cpp\ggml</code> 源码（master，commit 32da68d07）整理。类图为简化版，只保留对理解结构有用的字段，省略函数指针的完整签名。</p>
+  <nav>
+    <a href="#layers">1. 分层组件图</a>
+    <a href="#core">2. 张量与计算图类图</a>
+    <a href="#backend">3. 后端抽象类图</a>
+    <a href="#seq">4. 图计算时序图</a>
+    <a href="#state">5. 张量生命周期</a>
+    <a href="#index">6. 源码索引</a>
+  </nav>
+</header>
+
+<main>
+
+<section id="layers">
+  <h2>1. 分层组件图</h2>
+  <p>ggml 是一个 C 语言张量库，分成几层：上层应用（llama.cpp）只通过 ggml 核心 API 建图；ggml-backend 层负责把图切分后交给具体后端执行；各后端（CPU、CUDA、Metal、Vulkan 等）通过注册表注册自己。GGUF 模块独立负责模型文件的读写。</p>
+  <div class="diagram wide" id="d-layers"></div>
+  <script type="text/plain" data-mmd="d-layers">
+flowchart TD
+  subgraph APP [Application - llama.cpp]
+    LLAMA[llama.cpp model and context code]
+  end
+  subgraph CORE [ggml core - ggml.h and ggml.c]
+    OPS[ggml_op and ggml_type enums]
+    TENSOR[ggml_tensor and ggml_context]
+    GRAPH[ggml_cgraph and graph building]
+  end
+  subgraph FILE [gguf - gguf.h and gguf.cpp]
+    GGUF[gguf_context kv pairs and tensor info]
+  end
+  subgraph BACKEND [ggml-backend layer - ggml-backend.h]
+    REG[backend registry - ggml-backend-reg.cpp]
+    SCHED[ggml_backend_sched - split and dispatch]
+    GALLOC[ggml_gallocr - compute buffer planning]
+    BUF[ggml_backend_buffer and buffer_type]
+  end
+  subgraph IMPL [Backend implementations]
+    CPU[ggml-cpu]
+    CUDA[ggml-cuda]
+    METAL[ggml-metal]
+    VULKAN[ggml-vulkan]
+    MORE[ggml-sycl hip opencl and more]
+  end
+  LLAMA --> TENSOR
+  LLAMA --> GGUF
+  LLAMA --> SCHED
+  OPS --> TENSOR
+  TENSOR --> GRAPH
+  GRAPH --> SCHED
+  GGUF --> BUF
+  SCHED --> GALLOC
+  SCHED --> BUF
+  SCHED --> CPU
+  SCHED --> CUDA
+  SCHED --> METAL
+  CPU -.->|register| REG
+  CUDA -.->|register| REG
+  METAL -.->|register| REG
+  VULKAN -.->|register| REG
+  MORE -.->|register| REG
+  </script>
+</section>
+
+<section id="core">
+  <h2>2. 张量与计算图类图</h2>
+  <p>核心数据结构。<code>ggml_context</code> 是一块内存池，里面按对象顺序放置 <code>ggml_tensor</code>。张量通过 <code>src</code> 指针连成一张有向无环图（DAG），<code>ggml_cgraph</code> 收集需要计算的节点（nodes）和常量输入（leafs）。<code>gguf_context</code> 描述模型文件里的键值对和张量信息。</p>
+  <div class="diagram" id="d-core"></div>
+  <script type="text/plain" data-mmd="d-core">
+classDiagram
+  class ggml_init_params {
+    +size_t mem_size
+    +void mem_buffer
+    +bool no_alloc
+  }
+  class ggml_context {
+    +size_t mem_size
+    +void mem_buffer
+    +bool no_alloc
+    +int n_objects
+  }
+  class ggml_tensor {
+    +ggml_type type
+    +int64 ne
+    +size_t nb
+    +ggml_op op
+    +int32 op_params
+    +int32 flags
+    +ggml_tensor src
+    +ggml_tensor view_src
+    +size_t view_offs
+    +void data
+    +char name
+    +void extra
+    +ggml_backend_buffer buffer
+  }
+  class ggml_cgraph {
+    +int size
+    +int n_nodes
+    +int n_leafs
+    +ggml_tensor nodes
+    +ggml_tensor leafs
+    +ggml_tensor grads
+    +int32 use_counts
+    +ggml_cgraph_eval_order order
+    +uint64 uid
+  }
+  class gguf_context {
+    +uint32 version
+    +gguf_kv kv
+    +gguf_tensor_info info
+    +size_t alignment
+    +size_t offset
+    +size_t size
+    +void data
+  }
+  ggml_init_params ..> ggml_context : creates
+  ggml_context --> ggml_tensor : allocates
+  ggml_cgraph o-- ggml_tensor : nodes and leafs
+  ggml_tensor --> ggml_tensor : src and view_src
+  ggml_tensor --> ggml_backend_buffer : buffer
+  gguf_context ..> ggml_tensor : describes weights
+  </script>
+</section>
+
+<section id="backend">
+  <h2>3. 后端抽象类图</h2>
+  <p>ggml-backend 用 C 风格的 vtable 实现多态：<code>ggml_backend_i</code>、<code>ggml_backend_buffer_i</code>、<code>ggml_backend_buffer_type_i</code>、<code>ggml_backend_device_i</code>、<code>ggml_backend_reg_i</code> 都是函数指针结构体，每个后端填充自己的实现。调度器 <code>ggml_backend_sched</code> 把图切成若干 split，每个 split 交给一个后端执行；<code>ggml_gallocr</code> 负责为这些 split 规划计算缓冲区。</p>
+  <div class="diagram" id="d-backend"></div>
+  <script type="text/plain" data-mmd="d-backend">
+classDiagram
+  class ggml_backend {
+    +ggml_guid guid
+    +ggml_backend_i iface
+    +ggml_backend_device device
+    +void context
+  }
+  class ggml_backend_i {
+    +get_name()
+    +free()
+    +set_tensor_async()
+    +get_tensor_async()
+    +synchronize()
+    +graph_compute()
+    +event_record()
+    +event_wait()
+    +graph_optimize()
+  }
+  <<interface>> ggml_backend_i
+  class ggml_backend_cpu_context {
+    +int n_threads
+    +ggml_threadpool threadpool
+    +uint8 work_data
+    +size_t work_size
+  }
+  class ggml_backend_buffer {
+    +ggml_backend_buffer_type buft
+    +ggml_backend_buffer_i iface
+    +void context
+    +size_t size
+    +usage usage
+  }
+  class ggml_backend_buffer_type {
+    +ggml_backend_buffer_type_i iface
+    +ggml_backend_device device
+    +void context
+  }
+  class ggml_backend_device {
+    +ggml_backend_device_i iface
+    +ggml_backend_reg reg
+    +void context
+  }
+  class ggml_backend_reg {
+    +int api_version
+    +ggml_backend_reg_i iface
+    +void context
+  }
+  class ggml_backend_registry {
+    +ggml_backend_reg_entry backends
+    +ggml_backend_dev devices
+  }
+  class ggml_backend_sched {
+    +bool is_reset
+    +bool is_alloc
+    +int n_backends
+    +int n_copies
+    +bool op_offload
+    +ggml_cgraph graph
+  }
+  class ggml_backend_sched_split {
+    +int backend_id
+    +int i_start
+    +int i_end
+    +ggml_tensor inputs
+    +ggml_cgraph graph
+  }
+  class ggml_gallocr {
+    +ggml_backend_buffer_type bufts
+    +int n_buffers
+    +ggml_hash_set hash_set
+    +node_alloc node_allocs
+  }
+  ggml_backend *-- ggml_backend_i : iface
+  ggml_backend --> ggml_backend_device : device
+  ggml_backend --> ggml_backend_cpu_context : context for CPU
+  ggml_backend_buffer --> ggml_backend_buffer_type : buft
+  ggml_backend_buffer_type --> ggml_backend_device : device
+  ggml_backend_device --> ggml_backend_reg : reg
+  ggml_backend_registry o-- ggml_backend_reg : backends
+  ggml_backend_sched --> ggml_backend : backends
+  ggml_backend_sched --> ggml_backend_buffer_type : bufts
+  ggml_backend_sched *-- ggml_backend_sched_split : splits
+  ggml_backend_sched *-- ggml_gallocr : galloc
+  ggml_gallocr --> ggml_backend_buffer : compute buffers
+  ggml_backend_sched_split --> ggml_cgraph : graph view
+  </script>
+</section>
+
+<section id="seq">
+  <h2>4. 图计算时序图</h2>
+  <p>一次前向计算的典型调用顺序。注意 <code>ggml_backend_sched_alloc_graph</code> 内部先调用 <code>split_graph</code> 再分配 split 所需内存；<code>graph_compute</code> 时如果相邻 split 的后端不同，调度器会先拷贝输入张量。</p>
+  <div class="diagram" id="d-seq"></div>
+  <script type="text/plain" data-mmd="d-seq">
+sequenceDiagram
+  participant APP as Application
+  participant GG as ggml core
+  participant SCH as ggml_backend_sched
+  participant GAL as ggml_gallocr
+  participant CPU as CPU backend
+  APP->>GG: ggml_init with mem_size
+  APP->>GG: ggml_new_tensor and ops such as ggml_mul_mat
+  GG-->>APP: tensors linked through src
+  APP->>GG: ggml_build_forward_expand
+  APP->>SCH: ggml_backend_sched_reset
+  APP->>SCH: ggml_backend_sched_alloc_graph
+  SCH->>SCH: split graph by supports_op
+  SCH->>GAL: allocate split buffers
+  GAL-->>SCH: data pointers set
+  APP->>SCH: ggml_backend_sched_graph_compute
+  loop each split
+    SCH->>SCH: copy inputs if backend differs
+    SCH->>CPU: graph_compute
+    CPU-->>SCH: GGML_STATUS_SUCCESS
+  end
+  SCH-->>APP: ggml_status
+  </script>
+</section>
+
+<section id="state">
+  <h2>5. 张量生命周期状态图</h2>
+  <p>张量只是元数据，真正的数据位置由分配器决定。<code>no_alloc</code> 为真时，上下文里只有张量头，不分配数据内存，适合先建图再分配的流程。</p>
+  <div class="diagram" id="d-state"></div>
+  <script type="text/plain" data-mmd="d-state">
+stateDiagram-v2
+  [*] --> Metadata
+  Metadata --> Placed : gallocr assigns buffer and data
+  Placed --> Computed : backend writes output
+  Computed --> Placed : next graph evaluation reuses memory
+  Placed --> Released : buffer or context freed
+  Released --> [*]
+  </script>
+</section>
+
+<section id="index">
+  <h2>6. 源码索引</h2>
+  <table>
+    <tr><th>路径</th><th>作用</th></tr>
+    <tr><td><code>ggml/include/ggml.h</code></td><td>张量、<code>ggml_op</code>、<code>ggml_type</code>、建图与运算符的公开 API</td></tr>
+    <tr><td><code>ggml/src/ggml.c</code></td><td><code>ggml_context</code> 与张量、计算图的实现</td></tr>
+    <tr><td><code>ggml/src/ggml-impl.h</code></td><td><code>ggml_cgraph</code> 的内部定义</td></tr>
+    <tr><td><code>ggml/include/ggml-backend.h</code></td><td>后端公开 API：backend、buffer、buffer type、device、reg、sched</td></tr>
+    <tr><td><code>ggml/src/ggml-backend-impl.h</code></td><td>各类 vtable 接口定义，<code>GGML_BACKEND_API_VERSION</code> 为 3</td></tr>
+    <tr><td><code>ggml/src/ggml-backend.cpp</code></td><td><code>ggml_backend_sched</code> 的切分、分配与执行</td></tr>
+    <tr><td><code>ggml/src/ggml-backend-reg.cpp</code></td><td>后端注册表、动态加载（<code>ggml_backend_load_all</code>）</td></tr>
+    <tr><td><code>ggml/include/ggml-alloc.h</code>、<code>ggml/src/ggml-alloc.c</code></td><td><code>ggml_gallocr</code> 计算缓冲区分配</td></tr>
+    <tr><td><code>ggml/include/gguf.h</code>、<code>ggml/src/gguf.cpp</code></td><td>GGUF 模型文件的读写</td></tr>
+    <tr><td><code>ggml/src/ggml-cpu/ggml-cpu.cpp</code></td><td>CPU 后端实现，含 <code>ggml_backend_cpu_context</code></td></tr>
+    <tr><td><code>ggml/src/ggml-cuda</code>、<code>ggml-metal</code>、<code>ggml-vulkan</code> 等</td><td>其他硬件后端</td></tr>
+    <tr><td><code>ggml/src/ggml-backend-meta.cpp</code></td><td>多后端聚合（meta backend）</td></tr>
+  </table>
+  <p class="note">枚举规模：<code>ggml_type</code> 共 <code>GGML_TYPE_COUNT</code> = 44 种；<code>ggml_op</code> 覆盖逐元素运算、归一化、矩阵乘、形状变换、注意力、卷积、优化器等。图中的字段名取自源码，类型名做了简化。</p>
+</section>
+
+</main>
+
+<footer>
+  图由 Mermaid 渲染，需要联网加载 cdn.jsdelivr.net 上的 Mermaid 10.9.1。
+</footer>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js"></script>
+<script>
+(async () => {
+  const blocks = document.querySelectorAll('script[type="text/plain"][data-mmd]');
+  if (!window.mermaid) {
+    blocks.forEach(s => {
+      const host = document.getElementById(s.dataset.mmd);
+      host.classList.add('err');
+      host.textContent = '无法加载 Mermaid（需要联网访问 cdn.jsdelivr.net）。图源代码保留在页面的 script 标签中。';
+    });
+    return;
+  }
+  const dark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+  mermaid.initialize({
+    startOnLoad: false,
+    theme: dark ? 'dark' : 'default',
+    securityLevel: 'strict',
+    themeVariables: { fontSize: '18px' },
+    flowchart: { useMaxWidth: false, nodeSpacing: 60, rankSpacing: 80, padding: 16 },
+    sequence: { useMaxWidth: true },
+    class: { useMaxWidth: true },
+    state: { useMaxWidth: true }
+  });
+  for (const s of blocks) {
+    const host = document.getElementById(s.dataset.mmd);
+    try {
+      const { svg } = await mermaid.render('g-' + s.dataset.mmd, s.textContent.trim());
+      host.innerHTML = svg;
+    } catch (e) {
+      host.classList.add('err');
+      host.textContent = '渲染失败：' + e.message;
+    }
+  }
+})();
+</script>
+</body>
+</html>

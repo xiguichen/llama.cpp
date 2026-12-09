@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>llama.cpp 依赖关系图</title>
+<style>
+:root{
+  --bg:#f7f7f5;--fg:#1d1d1f;--muted:#6b6b6b;--line:#8b9096;--panel:#ffffff;--border:#d9dadd;
+  --exe:#dbeafe;--exe-b:#2563eb;
+  --impl:#ede9fe;--impl-b:#7c3aed;
+  --core:#dcfce7;--core-b:#16a34a;
+  --ggml:#ffedd5;--ggml-b:#ea580c;
+  --vend:#e5e7eb;--vend-b:#6b7280;
+  --ext:#fff;--ext-b:#6b7280;
+  --hi-out:#dc2626;--hi-in:#0891b2;
+  --band:#ffffff;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#111316;--fg:#e8e8ea;--muted:#9aa0a6;--line:#7b8189;--panel:#1b1e23;--border:#343840;
+    --exe:#1e3a5f;--impl:#3b2a5c;--core:#173d2a;--ggml:#4a2c12;--vend:#2a2d33;--ext:#1b1e23;--band:#16191d;
+    --hi-out:#f87171;--hi-in:#22d3ee;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#111316;--fg:#e8e8ea;--muted:#9aa0a6;--line:#7b8189;--panel:#1b1e23;--border:#343840;
+  --exe:#1e3a5f;--impl:#3b2a5c;--core:#173d2a;--ggml:#4a2c12;--vend:#2a2d33;--ext:#1b1e23;--band:#16191d;
+  --hi-out:#f87171;--hi-in:#22d3ee;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,"Microsoft YaHei",sans-serif;padding:16px}
+header h1{font-size:20px;margin:0 0 4px}
+header p{margin:0;color:var(--muted);font-size:13px}
+.legend{display:flex;flex-wrap:wrap;gap:12px;margin:12px 0;font-size:12px;color:var(--muted)}
+.legend span{display:inline-flex;align-items:center;gap:6px}
+.sw{width:14px;height:14px;border-radius:3px;border:1.5px solid;display:inline-block}
+.sw.dash{border-style:dashed}
+.wrap{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:8px;overflow-x:auto}
+svg{display:block;width:100%;height:auto;min-width:760px}
+.band{fill:var(--band);stroke:var(--border)}
+.band-title{font-size:12px;fill:var(--muted);font-weight:600}
+.node rect{stroke-width:1.5;rx:6}
+.node text{font:11.5px ui-monospace,Consolas,"Microsoft YaHei",monospace;fill:var(--fg);pointer-events:none}
+.node{cursor:pointer;transition:opacity .15s}
+.k-exe rect{fill:var(--exe);stroke:var(--exe-b)}
+.k-impl rect{fill:var(--impl);stroke:var(--impl-b)}
+.k-core rect{fill:var(--core);stroke:var(--core-b)}
+.k-ggml rect{fill:var(--ggml);stroke:var(--ggml-b)}
+.k-vend rect{fill:var(--vend);stroke:var(--vend-b)}
+.k-ext rect{fill:var(--ext);stroke:var(--ext-b);stroke-dasharray:4 3}
+.k-group rect{fill:var(--band);stroke:var(--muted);stroke-dasharray:5 4}
+.edge{fill:none;stroke:var(--line);stroke-width:.9;opacity:.45;transition:opacity .15s,stroke .15s}
+svg.active .edge{opacity:.06}
+svg.active .edge.hl-out{opacity:1;stroke:var(--hi-out);stroke-width:2}
+svg.active .edge.hl-in{opacity:1;stroke:var(--hi-in);stroke-width:2}
+svg.active .node{opacity:.25}
+svg.active .node.on{opacity:1}
+.sel rect{stroke-width:3}
+#detail{margin-top:12px;background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:12px 16px;font-size:13px;min-height:64px}
+#detail h2{font-size:15px;margin:0 0 6px}
+#detail .cols{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+@media (max-width:640px){#detail .cols{grid-template-columns:1fr}}
+#detail h3{font-size:12px;color:var(--muted);margin:4px 0;font-weight:600}
+#detail ul{margin:0;padding-left:18px}
+#detail code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
+.hint{color:var(--muted);font-size:12px;margin-top:8px}
+#detail .desc{margin:0 0 8px}
+#desc-table{margin-top:12px;background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:12px 16px;font-size:13px}
+#desc-table h2{font-size:15px;margin:0 0 4px}
+#desc-table h3{font-size:12px;color:var(--muted);margin:14px 0 4px;font-weight:600}
+#desc-table table{width:100%;border-collapse:collapse}
+#desc-table td{padding:4px 8px;border-top:1px solid var(--border);vertical-align:top}
+#desc-table td:first-child{white-space:nowrap;width:1%}
+#desc-table code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
+</style>
+</head>
+<body>
+<header>
+  <h1>llama.cpp 项目依赖关系图</h1>
+  <p>数据来源：各目录 CMakeLists.txt 中的 <code>target_link_libraries</code>（master @ 32da68d07）。箭头方向 = 依赖方指向被依赖方。</p>
+</header>
+
+<div class="legend">
+  <span><i class="sw" style="background:var(--exe);border-color:var(--exe-b)"></i>可执行程序</span>
+  <span><i class="sw" style="background:var(--impl);border-color:var(--impl-b)"></i>工具实现库 (*-impl)</span>
+  <span><i class="sw" style="background:var(--core);border-color:var(--core-b)"></i>核心库 (llama / common / server / mtmd)</span>
+  <span><i class="sw" style="background:var(--ggml);border-color:var(--ggml-b)"></i>ggml 及后端</span>
+  <span><i class="sw" style="background:var(--vend);border-color:var(--vend-b)"></i>vendor 内部库</span>
+  <span><i class="sw dash" style="background:var(--ext);border-color:var(--ext-b)"></i>外部库 / 分组</span>
+</div>
+
+<div class="wrap"><svg id="g" viewBox="0 0 1200 100" role="img" aria-label="llama.cpp dependency diagram">
+  <defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="var(--line)"/>
+    </marker>
+  </defs>
+  <g id="bands"></g>
+  <g id="edges"></g>
+  <g id="nodes"></g>
+</svg></div>
+
+<div id="detail">
+  <div class="hint">悬停节点查看其依赖关系；点击节点固定显示详情（再次点击取消）。</div>
+</div>
+
+<section id="desc-table"></section>
+
+<script>
+// ---- Data (from CMake target_link_libraries) ----
+const LAYERS = [
+  {title:'可执行程序 / 示例 / 测试', nodes:[
+    ['app','llama-app (llama)','exe'],
+    ['server','llama-server','exe'],
+    ['cli','llama-cli','exe'],
+    ['completion','llama-completion','exe'],
+    ['bench','llama-bench','exe'],
+    ['batched-bench','llama-batched-bench','exe'],
+    ['fit-params','llama-fit-params','exe'],
+    ['quantize','llama-quantize','exe'],
+    ['perplexity','llama-perplexity','exe'],
+    ['imatrix','llama-imatrix','exe'],
+    ['tokenize','llama-tokenize','exe'],
+    ['gguf-split','llama-gguf-split','exe'],
+    ['export-lora','llama-export-lora','exe'],
+    ['cvector','llama-cvector-generator','exe'],
+    ['results','llama-results','exe'],
+    ['mtmd-cli','llama-mtmd-cli','exe'],
+    ['tts','llama-tts','exe'],
+    ['rpc-server','ggml-rpc-server','exe'],
+    ['examples','examples/* (多个)','group'],
+    ['tests','tests/* (test-*)','group'],
+  ]},
+  {title:'工具实现库 (*-impl，供 llama-app 与各 exe 复用)', nodes:[
+    ['server-impl','llama-server-impl','impl'],
+    ['cli-impl','llama-cli-impl','impl'],
+    ['completion-impl','llama-completion-impl','impl'],
+    ['bench-impl','llama-bench-impl','impl'],
+    ['batched-bench-impl','llama-batched-bench-impl','impl'],
+    ['fit-params-impl','llama-fit-params-impl','impl'],
+    ['quantize-impl','llama-quantize-impl','impl'],
+    ['perplexity-impl','llama-perplexity-impl','impl'],
+  ]},
+  {title:'服务 / UI / 多模态', nodes:[
+    ['server-context','server-context','core'],
+    ['llama-ui','llama-ui (ui/apps/chat)','core'],
+    ['mtmd','mtmd','core'],
+  ]},
+  {title:'公共层', nodes:[
+    ['common','llama-common','core'],
+    ['common-base','llama-common-base','core'],
+  ]},
+  {title:'核心推理库', nodes:[
+    ['llama','llama (src/)','core'],
+  ]},
+  {title:'ggml 核心', nodes:[
+    ['ggml','ggml','ggml'],
+    ['ggml-base','ggml-base','ggml'],
+  ]},
+  {title:'ggml 后端', nodes:[
+    ['cpu','ggml-cpu','ggml'],
+    ['cuda','ggml-cuda','ggml'],
+    ['metal','ggml-metal','ggml'],
+    ['vulkan','ggml-vulkan','ggml'],
+    ['hip','ggml-hip','ggml'],
+    ['sycl','ggml-sycl','ggml'],
+    ['opencl','ggml-opencl','ggml'],
+    ['blas','ggml-blas','ggml'],
+    ['rpc','ggml-rpc','ggml'],
+    ['webgpu','ggml-webgpu','ggml'],
+    ['other','其它后端 (9 个)','group'],
+  ]},
+  {title:'vendor 与外部依赖', nodes:[
+    ['v-nlohmann','vendor::nlohmann','vend'],
+    ['v-sheredom','vendor::sheredom','vend'],
+    ['v-stb','vendor::stb','vend'],
+    ['v-miniaudio','vendor::miniaudio','vend'],
+    ['v-hash','vendor::hash','vend'],
+    ['httplib','cpp-httplib','vend'],
+    ['llguidance','llguidance (外部)','ext'],
+  ]},
+];
+
+// ---- Plain-language function description per node ----
+const DESC = {
+  'app': '统一应用入口：把各子命令的实现 (*-impl) 打包进一个程序',
+  'server': 'OpenAI 兼容的 HTTP 推理服务器，附带 Web 聊天界面',
+  'cli': '命令行交互式对话工具',
+  'completion': '单次文本续写（补全）工具',
+  'bench': '测速工具：测量提示词处理与文本生成的速度',
+  'batched-bench': '多序列并行（batch）的性能基准测试',
+  'fit-params': '根据硬件估算模型参数，判断模型能否装下、跑得动',
+  'quantize': '把 GGUF 模型量化为更小的格式，降低显存/内存占用',
+  'perplexity': '计算模型在文本上的困惑度，用于评估模型质量',
+  'imatrix': '生成重要性矩阵（importance matrix），辅助更好的量化',
+  'tokenize': '把文本切分成 token 并输出 token ID',
+  'gguf-split': '切分或合并大体积 GGUF 模型文件',
+  'export-lora': '把 LoRA 适配器合并进基础模型并导出',
+  'cvector': '生成控制向量（control vector），用于调整模型的输出倾向',
+  'results': '结果处理工具（tools/results，功能细节未逐一核对）',
+  'mtmd-cli': '多模态（图像 / 音频）命令行推理工具',
+  'tts': '文本转语音（TTS）推理工具',
+  'rpc-server': '远程 RPC 后端服务：把计算放到另一台机器上执行',
+  'examples': '示例程序合集（simple、batched、speculative 等），用于学习 API',
+  'tests': '单元与集成测试（test-*）',
+  'server-impl': 'llama-server 的实现代码，同时供 llama-app 复用',
+  'cli-impl': 'llama-cli 的实现代码，同时供 llama-app 复用',
+  'completion-impl': 'llama-completion 的实现代码，同时供 llama-app 复用',
+  'bench-impl': 'llama-bench 的实现代码，同时供 llama-app 复用',
+  'batched-bench-impl': 'llama-batched-bench 的实现代码，同时供 llama-app 复用',
+  'fit-params-impl': 'llama-fit-params 的实现代码，同时供 llama-app 复用',
+  'quantize-impl': 'llama-quantize 的实现代码，同时供 llama-app 复用',
+  'perplexity-impl': 'llama-perplexity 的实现代码，同时供 llama-app 复用',
+  'server-context': '服务器的推理核心：管理请求槽位（slot）与批处理调度',
+  'llama-ui': '服务器的 Web 聊天界面前端（ui/apps/chat）',
+  'mtmd': '多模态库：图像 / 音频的编码与输入处理',
+  'common': '公共工具库：参数解析、采样、聊天模板、模型下载等，被多数工具共用',
+  'common-base': '最底层公共基础库：JSON、日志、子进程等通用工具，不依赖 llama',
+  'llama': '核心推理库：加载 GGUF 模型并执行推理（KV 缓存、计算图等）',
+  'ggml': '张量计算框架：计算图与张量运算的核心 API',
+  'ggml-base': 'ggml 的基础定义与公共接口（不含具体硬件后端）',
+  'cpu': 'CPU 计算后端（默认后端，始终可用）',
+  'cuda': 'NVIDIA GPU 计算后端',
+  'metal': 'Apple GPU（Metal）计算后端',
+  'vulkan': 'Vulkan 跨平台 GPU 计算后端',
+  'hip': 'AMD GPU（HIP / ROCm）计算后端',
+  'sycl': 'Intel GPU（SYCL）计算后端',
+  'opencl': 'OpenCL 计算后端',
+  'blas': '基于 BLAS 矩阵库的加速后端',
+  'rpc': '远程后端客户端：把计算转发给 rpc-server',
+  'webgpu': 'WebGPU 计算后端',
+  'other': '其它后端（CANN、MUSA、Hexagon、OpenVINO 等 9 个）',
+  'v-nlohmann': 'nlohmann/json：JSON 解析与生成库',
+  'v-sheredom': 'subprocess.h：跨平台子进程调用库',
+  'v-stb': 'stb：单头文件图像读写库',
+  'v-miniaudio': 'miniaudio：音频解码库',
+  'v-hash': '哈希函数集合（sha1 / sha256 / xxhash）',
+  'httplib': 'cpp-httplib：轻量级 HTTP 服务器 / 客户端库',
+  'llguidance': '外部语法约束库，用于受约束的结构化输出（可选）',
+};
+
+// "src>dst": src depends on dst
+const EDGES = [
+  'app>server-impl','app>cli-impl','app>completion-impl','app>bench-impl','app>batched-bench-impl',
+  'app>fit-params-impl','app>quantize-impl','app>perplexity-impl',
+  'server>server-impl','cli>cli-impl','completion>completion-impl','bench>bench-impl',
+  'batched-bench>batched-bench-impl','fit-params>fit-params-impl','quantize>quantize-impl','perplexity>perplexity-impl',
+  'imatrix>common','imatrix>llama','tokenize>common','tokenize>llama','gguf-split>common','gguf-split>llama',
+  'export-lora>common','export-lora>llama','cvector>common','cvector>llama','results>common','results>llama',
+  'mtmd-cli>common','mtmd-cli>mtmd','tts>common','tts>llama','tts>mtmd','rpc-server>ggml',
+  'examples>common','examples>llama','examples>ggml',
+  'tests>llama','tests>server-context','tests>common','tests>httplib',
+  'server-impl>server-context','server-impl>llama-ui','server-impl>httplib','cli-impl>server-impl','cli-impl>common',
+  'completion-impl>common','completion-impl>llama','bench-impl>common','bench-impl>llama',
+  'batched-bench-impl>common','batched-bench-impl>llama','fit-params-impl>common','fit-params-impl>llama',
+  'quantize-impl>common','quantize-impl>llama','perplexity-impl>common','perplexity-impl>llama',
+  'server-context>common','server-context>mtmd',
+  'mtmd>llama','mtmd>ggml','mtmd>v-hash','mtmd>v-miniaudio','mtmd>v-stb','mtmd>v-sheredom',
+  'common>common-base','common>llama','common>httplib','common>llguidance',
+  'common-base>v-nlohmann','common-base>v-sheredom',
+  'llama>ggml','ggml>ggml-base',
+  'ggml>cpu','ggml>cuda','ggml>metal','ggml>vulkan','ggml>hip','ggml>sycl','ggml>opencl','ggml>blas',
+  'ggml>rpc','ggml>webgpu','ggml>other',
+  'cpu>ggml-base','cuda>ggml-base','metal>ggml-base','vulkan>ggml-base','vulkan>cpu','hip>ggml-base',
+  'sycl>ggml-base','opencl>ggml-base','blas>ggml-base','rpc>ggml-base','webgpu>ggml-base','other>ggml-base',
+];
+
+// ---- Layout ----
+const NS = 'http://www.w3.org/2000/svg';
+const W = 1200, NW = 168, NH = 30, GX = 12, GY = 12, LABEL = 24, PAD = 16, BANDGAP = 10;
+const COLS = Math.floor((W - 2 * PAD) / (NW + GX));
+const svg = document.getElementById('g');
+const gBands = document.getElementById('bands');
+const gEdges = document.getElementById('edges');
+const gNodes = document.getElementById('nodes');
+const detail = document.getElementById('detail');
+const el = (t, a, p) => { const e = document.createElementNS(NS, t); for (const k in a) e.setAttribute(k, a[k]); if (p) p.appendChild(e); return e; };
+
+const pos = {}, label = {}, kind = {};
+let y = 8;
+for (const L of LAYERS) {
+  const rows = Math.ceil(L.nodes.length / COLS);
+  const h = LABEL + rows * (NH + GY) - GY + PAD;
+  el('rect', {x: 4, y, width: W - 8, height: h, rx: 8, class: 'band'}, gBands);
+  el('text', {x: PAD, y: y + 16, class: 'band-title'}, gBands).textContent = L.title;
+  L.nodes.forEach(([id, text, k], i) => {
+    const c = i % COLS, r = Math.floor(i / COLS);
+    pos[id] = {x: PAD + c * (NW + GX), y: y + LABEL + r * (NH + GY)};
+    label[id] = text; kind[id] = k;
+  });
+  y += h + BANDGAP;
+}
+svg.setAttribute('viewBox', `0 0 ${W} ${y}`);
+
+// ---- Edges ----
+const edges = [];
+for (const e of EDGES) {
+  const [s, t] = e.split('>');
+  const a = pos[s], b = pos[t];
+  if (!a || !b) { console.warn('unknown node in edge', e); continue; }
+  let d;
+  if (a.y === b.y) {
+    // same row: arc above the boxes
+    const sx = a.x + (b.x > a.x ? NW : 0), tx = b.x + (b.x > a.x ? 0 : NW);
+    const sy = a.y + NH / 2, ty = b.y + NH / 2;
+    d = `M${sx},${sy} Q${(sx + tx) / 2},${a.y - 14} ${tx},${ty}`;
+  } else {
+    const down = b.y > a.y;
+    const sx = a.x + NW / 2, tx = b.x + NW / 2;
+    const sy = down ? a.y + NH : a.y, ty = down ? b.y : b.y + NH;
+    const my = (sy + ty) / 2;
+    d = `M${sx},${sy} C${sx},${my} ${tx},${my} ${tx},${ty}`;
+  }
+  const p = el('path', {d, class: 'edge', 'marker-end': 'url(#ah)'}, gEdges);
+  edges.push({s, t, p});
+}
+
+// ---- Nodes ----
+const nodeEls = {};
+for (const id in pos) {
+  const g = el('g', {class: `node k-${kind[id]}`, 'data-id': id}, gNodes);
+  el('rect', {x: pos[id].x, y: pos[id].y, width: NW, height: NH}, g);
+  el('title', {}, g).textContent = DESC[id] || label[id];
+  const tx = el('text', {x: pos[id].x + 8, y: pos[id].y + NH / 2 + 4}, g);
+  tx.textContent = label[id];
+  nodeEls[id] = g;
+  g.addEventListener('mouseenter', () => { if (!selected) apply(id); });
+  g.addEventListener('mouseleave', () => { if (!selected) apply(null); });
+  g.addEventListener('click', () => { selected = (selected === id) ? null : id; apply(selected); });
+}
+
+// ---- Highlight & details ----
+let selected = null;
+const esc = s => s.replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
+function list(ids) {
+  if (!ids.length) return '<ul><li>（无）</li></ul>';
+  return '<ul>' + ids.map(i => `<li><code>${esc(label[i])}</code></li>`).join('') + '</ul>';
+}
+function apply(id) {
+  for (const k in nodeEls) nodeEls[k].classList.remove('sel');
+  if (!id) {
+    svg.classList.remove('active');
+    edges.forEach(e => e.p.classList.remove('hl-out', 'hl-in'));
+    Object.values(nodeEls).forEach(n => n.classList.remove('on'));
+    detail.innerHTML = '<div class="hint">悬停节点查看其依赖关系；点击节点固定显示详情（再次点击取消）。</div>';
+    return;
+  }
+  svg.classList.add('active');
+  const on = new Set([id]);
+  const deps = [], users = [];
+  edges.forEach(e => {
+    const out = e.s === id, inn = e.t === id;
+    e.p.classList.toggle('hl-out', out);
+    e.p.classList.toggle('hl-in', inn);
+    if (out) { on.add(e.t); deps.push(e.t); }
+    if (inn) { on.add(e.s); users.push(e.s); }
+  });
+  for (const k in nodeEls) nodeEls[k].classList.toggle('on', on.has(k));
+  nodeEls[id].classList.add('sel');
+  detail.innerHTML = `<h2>${esc(label[id])}</h2><p class="desc">${esc(DESC[id] || '')}</p><div class="cols">
+    <div><h3>依赖（直接依赖 ${deps.length} 个）</h3>${list(deps)}</div>
+    <div><h3>被依赖（直接被 ${users.length} 个使用）</h3>${list(users)}</div></div>`;
+}
+
+// ---- Static description table (always visible, grouped by layer) ----
+document.getElementById('desc-table').innerHTML = '<h2>各项目功能说明</h2>' + LAYERS.map(L =>
+  `<h3>${esc(L.title)}</h3><table>` + L.nodes.map(([id]) =>
+    `<tr><td><code>${esc(label[id])}</code></td><td>${esc(DESC[id] || '')}</td></tr>`).join('') + '</table>'
+).join('');
+</script>
+</body>
+</html>

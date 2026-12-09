@@ -10,6 +10,7 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-expert-stream.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
@@ -595,6 +596,12 @@ llama_context::llama_context(
 
         if (cparams.moe_cache_size > 0) {
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+        }
+
+        // fork: CPU expert slot cache (experimental)
+        if (params.expert_cache_slots > 0 && moe_cache == nullptr) {
+            expert_stream = std::make_unique<llama_expert_stream>(model, params.expert_cache_slots,
+                    params.expert_prefetch, params.expert_prefetch_cap);
         }
 
         sched_reserve();
@@ -3119,6 +3126,7 @@ llm_graph_params llama_context::graph_params(
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
+        /*.expert_stream =*/ expert_stream.get(),
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
@@ -4497,6 +4505,9 @@ llama_context_params llama_context_default_params() {
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
+        /*.expert_cache_slots          =*/ 0,
+        /*.expert_prefetch             =*/ true,
+        /*.expert_prefetch_cap         =*/ 0,
     };
 
     return result;

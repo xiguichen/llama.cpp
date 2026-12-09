@@ -79,6 +79,7 @@ struct llama_model_loader {
 
     bool use_mmap = false;
     bool use_direct_io = false;
+    bool resident_dense = false; // fork: weights other than the MoE experts are read into RAM, the experts stay mapped
     bool check_tensors;
     bool no_alloc;
     bool load_mtp;
@@ -146,16 +147,20 @@ struct llama_model_loader {
         }
     };
 
-    // lazy tensors need dedicated context
+    // lazy tensors need dedicated context, and so do the resident tensors (read into RAM, not mapped)
     struct ctx_key {
         ggml_backend_buffer_type_t buft;
         bool lazy;
+        bool resident;
     };
 
     struct ctx_key_comparator {
         bool operator()(const ctx_key & lhs, const ctx_key & rhs) const {
             if (lhs.lazy != rhs.lazy) {
                 return lhs.lazy < rhs.lazy;
+            }
+            if (lhs.resident != rhs.resident) {
+                return lhs.resident < rhs.resident;
             }
             return strcmp(ggml_backend_buft_name(lhs.buft), ggml_backend_buft_name(rhs.buft)) < 0;
         }

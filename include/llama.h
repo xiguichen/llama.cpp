@@ -212,6 +212,7 @@ extern "C" {
         LLAMA_LOAD_MODE_MLOCK      =  2, // force system to keep model in RAM rather than swapping or compressing
         LLAMA_LOAD_MODE_MMAP_MLOCK =  3, // mmap + force system to keep model in RAM rather than swapping or compressing
         LLAMA_LOAD_MODE_DIRECT_IO  =  4, // use direct I/O if available
+        LLAMA_LOAD_MODE_MMAP_RESIDENT = 5, // fork: mmap the MoE experts, read every other weight into RAM
     };
 
     LLAMA_API const char * llama_load_mode_name(enum llama_load_mode load_mode);
@@ -436,6 +437,11 @@ extern "C" {
         // a source/target/parent context
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
         struct llama_context * ctx_other;
+
+        // fork: CPU expert slot cache for MoE models (see docs/fork/ios-moe-prefetch.md)
+        int32_t expert_cache_slots;     // expert slots per MoE layer, 0 = disabled
+        bool    expert_prefetch;        // read the experts predicted for the next layer while this layer computes
+        int32_t expert_prefetch_cap;    // max experts queued per layer and window, 0 = default (4)
     };
 
     struct llama_model_tensor_override {

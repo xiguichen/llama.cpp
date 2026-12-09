@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ggml_tensor vs gguf_context</title>
+<style>
+  :root {
+    --bg: #ffffff;
+    --fg: #1d2330;
+    --muted: #5b6474;
+    --card: #f5f7fa;
+    --border: #d9dee7;
+    --accent: #2563eb;
+    --accent-2: #0d9488;
+    --accent-3: #b45309;
+    --code-bg: #eef2f7;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0f1419;
+      --fg: #e6e9ef;
+      --muted: #9aa4b2;
+      --card: #171e26;
+      --border: #2a3441;
+      --accent: #60a5fa;
+      --accent-2: #2dd4bf;
+      --accent-3: #fbbf24;
+      --code-bg: #1e2733;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #0f1419;
+    --fg: #e6e9ef;
+    --muted: #9aa4b2;
+    --card: #171e26;
+    --border: #2a3441;
+    --accent: #60a5fa;
+    --accent-2: #2dd4bf;
+    --accent-3: #fbbf24;
+    --code-bg: #1e2733;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 24px 16px 48px;
+    background: var(--bg);
+    color: var(--fg);
+    font: 15px/1.6 -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+  .wrap { width: 100%; }
+  h1 { font-size: 26px; margin: 0 0 4px; }
+  h2 { font-size: 19px; margin: 36px 0 10px; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
+  h3 { font-size: 16px; margin: 20px 0 6px; }
+  p, li { color: var(--fg); }
+  .sub { color: var(--muted); margin: 0 0 18px; }
+  code, pre { font-family: Consolas, "Cascadia Mono", Menlo, monospace; font-size: 13px; }
+  code { background: var(--code-bg); padding: 1px 5px; border-radius: 4px; }
+  pre {
+    background: var(--code-bg);
+    padding: 12px 14px;
+    border-radius: 8px;
+    overflow-x: auto;
+    margin: 10px 0;
+    white-space: pre;
+  }
+  .tldr {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-left: 4px solid var(--accent);
+    border-radius: 8px;
+    padding: 14px 18px;
+  }
+  .tldr p { margin: 6px 0; }
+  .grid2 { display: grid; grid-template-columns: 1fr; gap: 16px; }
+  @media (min-width: 800px) { .grid2 { grid-template-columns: 1fr 1fr; } }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px 18px;
+  }
+  .card.t { border-top: 4px solid var(--accent); }
+  .card.c { border-top: 4px solid var(--accent-2); }
+  .card h3 { margin-top: 0; }
+  table { width: 100%; border-collapse: collapse; margin: 10px 0; font-size: 14px; }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; }
+  .tag { display: inline-block; font-size: 12px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
+  .muted { color: var(--muted); }
+  .flow {
+    display: flex; flex-direction: column; gap: 0; align-items: stretch;
+    margin: 12px 0;
+  }
+  .flow .box {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 14px;
+  }
+  .flow .box b { display: block; }
+  .flow .arrow { text-align: center; color: var(--muted); font-family: Consolas, monospace; line-height: 1.2; }
+  .lane-a { border-left: 4px solid var(--accent); }
+  .lane-b { border-left: 4px solid var(--accent-2); }
+  .lane-c { border-left: 4px solid var(--accent-3); }
+  .struct {
+    font-family: Consolas, monospace; font-size: 13px;
+    background: var(--code-bg); border-radius: 8px; padding: 12px 14px; overflow-x: auto; white-space: pre;
+  }
+  .note { border-left: 4px solid var(--accent-3); background: var(--card); padding: 10px 14px; border-radius: 6px; margin: 12px 0; }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>ggml_tensor vs gguf_context</h1>
+<p class="sub">How llama.cpp represents a model file in memory: what each struct is, and how they relate. Source is the llama.cpp tree at the current master checkout.</p>
+
+<div class="tldr">
+  <p><b>Short answer.</b></p>
+  <p><b><code>gguf_context</code></b> is the in-memory image of a <b>GGUF file</b>. It holds the key/value metadata, the list of tensor descriptors, and (optionally) the raw data blob. It is a file container. It does no math.</p>
+  <p><b><code>ggml_tensor</code></b> is one <b>multi-dimensional array node</b> in ggml. It holds shape, type, strides, the data pointer, and the op that produces it. It is the unit that ggml compute graphs are built from.</p>
+  <p><b>Relationship:</b> the loader reads a GGUF file into a <code>gguf_context</code>. For each tensor entry there, it creates a real <code>ggml_tensor</code> with the same name, shape and type. It allocates backend memory for that tensor and fills the data from the file. The <code>gguf_context</code> is the table of contents. The <code>ggml_tensor</code> is the live object used by the model code.</p>
+</div>
+
+<h2>1. The two structs at a glance</h2>
+
+<div class="grid2">
+  <div class="card t">
+    <h3><code>struct gguf_context</code> <span class="tag">file container</span></h3>
+    <p class="muted">Defined in <code>ggml/src/gguf.cpp:219</code>. Public handle in <code>ggml/include/gguf.h</code>.</p>
+<div class="struct">struct gguf_context {
+    uint32_t version;              // GGUF format version
+    std::vector&lt;gguf_kv&gt;  kv;      // metadata key/value pairs
+    std::vector&lt;gguf_tensor_info&gt; info; // one entry per tensor
+    size_t alignment;              // data alignment (default 32)
+    size_t offset;                 // where the data section starts in the file
+    size_t size;                   // size of the data section in bytes
+    void * data;                   // raw data blob (nullptr if not loaded)
+};</div>
+  </div>
+  <div class="card c">
+    <h3><code>struct ggml_tensor</code> <span class="tag">compute node + array</span></h3>
+    <p class="muted">Defined in <code>ggml/include/ggml.h:519</code>.</p>
+<div class="struct">struct ggml_tensor {
+    enum ggml_type type;           // F32, F16, Q4_K, ...
+    ggml_backend_buffer * buffer;  // backend memory that owns data
+    int64_t ne[GGML_MAX_DIMS];     // number of elements per dim
+    size_t  nb[GGML_MAX_DIMS];     // stride in bytes per dim
+    enum ggml_op op;               // op that produced this tensor
+    int32_t op_params[...];        // op arguments
+    int32_t flags;
+    struct ggml_tensor * src[GGML_MAX_SRC]; // inputs of op
+    struct ggml_tensor * view_src; // base tensor if this is a view
+    size_t view_offs;
+    void * data;                   // the actual bytes
+    char   name[GGML_MAX_NAME];    // e.g. "blk.0.attn_q.weight"
+    void * extra;                  // backend-specific data
+};</div>
+  </div>
+</div>
+
+<h2>2. What each one is responsible for</h2>
+
+<table>
+  <tr><th></th><th><code>gguf_context</code></th><th><code>ggml_tensor</code></th></tr>
+  <tr><td>Belongs to</td><td>The GGUF file format (<code>gguf.h</code>, <code>gguf.cpp</code>)</td><td>The ggml tensor library (<code>ggml.h</code>, <code>ggml.c</code>)</td></tr>
+  <tr><td>Represents</td><td>A whole file: header, metadata, tensor table, data section</td><td>One array, or one node in a compute graph</td></tr>
+  <tr><td>Holds data?</td><td>Optionally, as one big blob (<code>data</code>). Usually it is only mmapped or read on demand.</td><td>Yes, through <code>data</code>. Its bytes can live in a backend buffer (CPU, CUDA, Metal, ...).</td></tr>
+  <tr><td>Does computation?</td><td>No</td><td>Describes an op (<code>op</code>, <code>src[]</code>) and is run by the backend</td></tr>
+  <tr><td>Lifetime</td><td>Created by <code>gguf_init_from_file</code>, freed by <code>gguf_free</code></td><td>Lives in a <code>ggml_context</code> arena, or in a compute graph for one step</td></tr>
+  <tr><td>Key accessors</td><td><code>gguf_find_key</code>, <code>gguf_get_val_*</code>, <code>gguf_get_n_tensors</code>, <code>gguf_get_tensor_name</code>, <code>gguf_get_tensor_offset</code></td><td><code>ggml_new_tensor_*</code>, <code>ggml_get_name</code>, <code>ggml_mul_mat</code>, <code>ggml_graph_compute</code></td></tr>
+</table>
+
+<h2>3. Inside gguf_context: the tensor table</h2>
+
+<p>Each tensor entry in a <code>gguf_context</code> is a <code>gguf_tensor_info</code> (<code>ggml/src/gguf.cpp:214</code>):</p>
+<div class="struct">struct gguf_tensor_info {
+    struct ggml_tensor t;  // shape, type and name, for holding the equivalent info
+    uint64_t offset;       // offset from the start of the data section (multiple of alignment)
+};</div>
+
+<p>So the file-side descriptor <em>embeds</em> a <code>ggml_tensor</code>, but only as a metadata holder. Its <code>data</code> pointer stays null. The bytes are not read until someone asks for them. The real address of a tensor's bytes in the file is:</p>
+<pre>absolute file offset = gguf_get_data_offset(ctx) + gguf_get_tensor_offset(ctx, tensor_id)</pre>
+<p class="muted">That exact formula is used in <code>src/llama-adapter.cpp:406</code>.</p>
+
+<h2>4. Inside ggml_tensor: an array plus an op</h2>
+
+<p>A <code>ggml_tensor</code> does two jobs at once:</p>
+<ul>
+  <li><b>As data:</b> <code>type</code>, <code>ne[]</code>, <code>nb[]</code> and <code>data</code> describe an n-dimensional array. For example, a weight matrix is <code>ne = {n_embd, n_ff, 1, 1}</code> with <code>type = Q4_K</code>.</li>
+  <li><b>As graph node:</b> <code>op</code> and <code>src[]</code> say how this tensor is computed from other tensors. A <code>GGML_OP_MUL_MAT</code> node points at its two inputs. A leaf weight tensor has <code>op = GGML_OP_NONE</code>.</li>
+</ul>
+<p>Views (<code>ggml_view_*</code>, reshape, transpose) are also <code>ggml_tensor</code>s. They reuse another tensor's memory via <code>view_src</code> and <code>view_offs</code>.</p>
+
+<h2>5. How they are connected: loading a model</h2>
+
+<p>This is the path <code>llama_model_loader</code> follows for a model file. The line numbers point into <code>src/llama-model-loader.cpp</code> and <code>ggml/src/gguf.cpp</code>.</p>
+
+<div class="flow">
+  <div class="box lane-a"><b>1. Parse the file header and table of contents</b>
+    <code>gguf_init_from_file(fname, params)</code> returns a <code>gguf_context</code>. Metadata goes into <code>kv</code>, and one <code>gguf_tensor_info</code> is added per tensor. The data is not loaded yet. (<code>llama-model-loader.cpp:575</code>, <code>gguf.cpp:1013</code>)</div>
+  <div class="flow arrow">|  metadata lookup: gguf_find_key, gguf_get_val_u32 ... (e.g. "llama.context_length")</div>
+  <div class="box lane-b"><b>2. Describe each tensor the model needs</b>
+    For a name like <code>blk.0.attn_q.weight</code>, the loader calls <code>gguf_find_tensor</code> to get its type. It then builds a <code>ggml_tensor t_meta</code> with the expected shape, sets its name, and calls <code>ggml_dup_tensor</code> in a <code>ggml_context</code> for the chosen buffer type. (<code>llama-model-loader.cpp:1455-1491</code>)</div>
+  <div class="flow arrow">|  backend memory is reserved for all tensors in the ggml_context</div>
+  <div class="box lane-c"><b>3. Allocate backend buffers</b>
+    <code>ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft)</code> reserves memory on the CPU, GPU or other device for every <code>ggml_tensor</code> in the context and sets each <code>tensor->data</code> and <code>tensor->buffer</code>.</div>
+  <div class="flow arrow">|  copy the bytes from the file: data offset + tensor offset</div>
+  <div class="box lane-a"><b>4. Fill the data</b>
+    For each tensor, the bytes at <code>gguf_get_data_offset + gguf_get_tensor_offset</code> are read (or mmapped) into the tensor's buffer.</div>
+  <div class="flow arrow">|  later: build the compute graph from ggml_tensor nodes</div>
+  <div class="box lane-b"><b>5. Inference</b>
+    The model code creates graph nodes such as <code>ggml_mul_mat(ctx, W, x)</code> using the weight <code>ggml_tensor</code>s. The backend executes the graph. The <code>gguf_context</code> is not needed anymore for this.</div>
+</div>
+
+<div class="note">
+  <b>Key point.</b> The <code>gguf_context</code> is not the model. It is the file's index, and it is needed while the weights are loaded. After that, the model lives in <code>ggml_tensor</code> objects. Those tensors have copied the shape and type from the <code>gguf_context</code>, and they have their own data.
+</div>
+
+<h2>6. The same flow in code</h2>
+<pre>// 1. file -> gguf_context (metadata + tensor table, no weight data yet)
+gguf_init_params gp = { /*no_alloc*/ true, /*ctx*/ nullptr };
+gguf_context * g = gguf_init_from_file("model.gguf", gp);
+
+// 2. read metadata
+int64_t k = gguf_find_key(g, "llama.context_length");
+uint32_t n_ctx = gguf_get_val_u32(g, k);
+
+// 3. one ggml_tensor per gguf tensor (what the loader does for every weight)
+int64_t tid = gguf_find_tensor(g, "blk.0.attn_q.weight");
+enum ggml_type type = gguf_get_tensor_type(g, tid);
+ggml_tensor * w = ggml_new_tensor_2d(ctx, type, n_embd, n_embd);
+ggml_set_name(w, "blk.0.attn_q.weight");
+
+// 4. allocate memory and copy bytes from the file
+ggml_backend_alloc_ctx_tensors(ctx, backend);
+size_t off = gguf_get_data_offset(g) + gguf_get_tensor_offset(g, tid);
+// ... read ggml_nbytes(w) bytes at `off` into w->data
+
+// 5. graph (per inference step)
+ggml_tensor * q = ggml_mul_mat(ctx_graph, w, x);</pre>
+<p class="muted">The snippet is simplified. Real code is in <code>src/llama-model-loader.cpp</code> and the <code>ggml_new_tensor_*</code> wrappers in <code>ggml/src/ggml.c</code>.</p>
+
+<h2>7. Where ggml_context fits in</h2>
+<p>
+  A <code>ggml_context</code> (<code>ggml/src/ggml.c:992</code>) is a memory arena. It holds <code>ggml_tensor</code> objects, and its <code>no_alloc</code> flag says whether it also holds their data. The loader uses it to store the weight tensors. Compute graphs use another context for their temporary nodes. The three types are related like this:
+</p>
+<div class="struct">GGUF file on disk
+   |
+   |  gguf_init_from_file()                 (no_alloc = true, so no data yet)
+   v
+gguf_context ----- kv[] ----------------> metadata (hparams, vocab, ...)
+   |
+   +------ info[i].t (ggml_tensor) -----> shape + type of tensor i  (metadata only)
+   |                                      offset of its bytes in the file
+   |  for each needed tensor:
+   |  ggml_new_tensor / ggml_dup_tensor   (ggml_context arena)
+   v
+ggml_tensor (weight) ---- data ----------> backend buffer (CPU / GPU), filled from file
+   |
+   |  used as src[] input when building a graph
+   v
+ggml_tensor (op node) ---- op, src[] ----> computed by the backend at inference time</div>
+
+<h2>8. Common questions</h2>
+<div class="grid2">
+  <div class="card">
+    <h3>Can a gguf_context be used to run a model?</h3>
+    <p>No. It only gives metadata and raw file layout. Running a model needs <code>ggml_tensor</code>s with allocated data, and a graph built from them.</p>
+  </div>
+  <div class="card">
+    <h3>Does every tensor in the file become a ggml_tensor?</h3>
+    <p>Not always. The loader only creates tensors that the architecture asks for. Unused tensors stay as <code>gguf_tensor_info</code> entries.</p>
+  </div>
+  <div class="card">
+    <h3>Why does gguf_tensor_info embed a ggml_tensor?</h3>
+    <p>It reuses the existing shape and type fields (<code>ne</code>, <code>nb</code>, <code>type</code>, <code>name</code>), so the GGUF code does not need a second struct for them. Only <code>data</code> is unused.</p>
+  </div>
+  <div class="card">
+    <h3>Who frees what?</h3>
+    <p>The loader keeps the <code>gguf_context</code> alive while it loads. Then it frees it with <code>gguf_free</code>. The <code>ggml_tensor</code>s are freed when their <code>ggml_context</code> is freed, and their backend buffers are released with that context.</p>
+  </div>
+</div>
+
+<h2>9. Source references</h2>
+<table>
+  <tr><th>Item</th><th>Location</th></tr>
+  <tr><td><code>struct ggml_tensor</code></td><td><code>ggml/include/ggml.h:519</code></td></tr>
+  <tr><td><code>struct gguf_tensor_info</code></td><td><code>ggml/src/gguf.cpp:214</code></td></tr>
+  <tr><td><code>struct gguf_context</code></td><td><code>ggml/src/gguf.cpp:219</code></td></tr>
+  <tr><td><code>struct ggml_context</code></td><td><code>ggml/src/ggml.c:992</code></td></tr>
+  <tr><td>GGUF public API (init, find key, tensor offset)</td><td><code>ggml/include/gguf.h:73-132</code></td></tr>
+  <tr><td>Creating tensors from GGUF metadata</td><td><code>src/llama-model-loader.cpp:1455-1491</code></td></tr>
+  <tr><td>Offset arithmetic for tensor data</td><td><code>src/llama-adapter.cpp:406</code></td></tr>
+</table>
+
+</div>
+</body>
+</html>
