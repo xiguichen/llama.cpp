@@ -7,7 +7,7 @@ on:
     types:
       - completed
     branches:
-      - /ios-moe-prefetch
+      - master
 
 run-name: "Publish ${{ github.event.workflow_run.display_title }}"
 
@@ -18,7 +18,7 @@ permissions:
 
 env:
   GH_TOKEN: ${{ github.token }}
-  BRANCH_NAME: /ios-moe-prefetch
+  BRANCH_NAME: master
 
 jobs:
   publish:
