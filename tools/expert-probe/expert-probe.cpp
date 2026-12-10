@@ -105,12 +105,98 @@ static std::vector<int> top_n(const float * v, int64_t n, int64_t k) {
     return idx;
 }
 
+// Score layer l+1's router applied to layer l's router input against the actual top-k of layer l+1.
+// Works for a prefill window (many tokens) and for a single decode step (one token).
+struct probe_stats {
+    int64_t n_eval = 0;
+    double sum_recall = 0, sum_top1 = 0, sum_reuse = 0;
+    std::vector<double> layer_sum, layer_cnt;
+};
+
+static probe_stats evaluate(const probe_state & st, int n_layer) {
+    probe_stats out;
+    out.layer_sum.assign(n_layer, 0.0);
+    out.layer_cnt.assign(n_layer, 0.0);
+
+    const int64_t n_embd = st.n_embd, n_expert = st.n_expert, n_used = st.n_used;
+    for (int l = 0; l + 1 < n_layer; ++l) {
+        if (st.x.count(l) == 0 || st.gate.count(l + 1) == 0 || st.topk.count(l + 1) == 0 || st.topk.count(l) == 0) {
+            continue;
+        }
+        const auto & x  = st.x.at(l);
+        const auto & g  = st.gate.at(l + 1);
+        const auto & a1 = st.topk.at(l + 1);
+        const auto & a0 = st.topk.at(l);
+        const int64_t nx = (int64_t) x.size() / n_embd;
+        if (nx != (int64_t) a1.size() / n_used) continue;  // the last layer computes only the output tokens
+        for (int64_t t = 0; t < nx; ++t) {
+            std::vector<float> logits(n_expert);
+            for (int64_t e = 0; e < n_expert; ++e) {
+                float s = 0;
+                for (int64_t k = 0; k < n_embd; ++k) s += g[e * n_embd + k] * x[t * n_embd + k];
+                logits[e] = s;
+            }
+            std::vector<int> pred = top_n(logits.data(), n_expert, n_used);
+            std::set<int> actual(a1.begin() + t * n_used, a1.begin() + (t + 1) * n_used);
+            std::set<int> prev(a0.begin() + t * n_used, a0.begin() + (t + 1) * n_used);
+
+            int hit = 0, reuse = 0;
+            for (int e : pred) hit += actual.count(e);
+            for (int e : prev) reuse += actual.count(e);
+            const double recall = (double) hit / n_used;
+            out.sum_recall += recall;
+            out.sum_top1   += actual.count(pred[0]) ? 1.0 : 0.0;
+            out.sum_reuse  += (double) reuse / n_used;
+            out.layer_sum[l + 1] += recall;
+            out.layer_cnt[l + 1] += 1;
+            out.n_eval++;
+        }
+    }
+    return out;
+}
+
+static void add_stats(probe_stats & dst, const probe_stats & src) {
+    dst.n_eval    += src.n_eval;
+    dst.sum_recall += src.sum_recall;
+    dst.sum_top1   += src.sum_top1;
+    dst.sum_reuse  += src.sum_reuse;
+    if (dst.layer_sum.size() < src.layer_sum.size()) {
+        dst.layer_sum.resize(src.layer_sum.size(), 0.0);
+        dst.layer_cnt.resize(src.layer_cnt.size(), 0.0);
+    }
+    for (size_t i = 0; i < src.layer_sum.size(); ++i) {
+        dst.layer_sum[i] += src.layer_sum[i];
+        dst.layer_cnt[i] += src.layer_cnt[i];
+    }
+}
+
+static void print_stats(const char * tag, const probe_stats & s, int64_t n_expert, int64_t n_used, int n_layer) {
+    if (s.n_eval == 0) {
+        std::printf("%s: nothing to evaluate\n", tag);
+        return;
+    }
+    std::printf("%s: token x layer pairs: %lld\n", tag, (long long) s.n_eval);
+    std::printf("%s: recall@%lld: %.4f\n", tag, (long long) n_used, s.sum_recall / s.n_eval);
+    std::printf("%s: top-1 hit:  %.4f\n", tag, s.sum_top1 / s.n_eval);
+    std::printf("%s: random:     %.4f\n", tag, (double) n_used / n_expert);
+    std::printf("%s: reuse l:   %.4f\n", tag, s.sum_reuse / s.n_eval);
+    double lo = 1.0, hi = 0.0;
+    for (int l = 1; l < n_layer; ++l) {
+        if (s.layer_cnt[l] == 0) continue;
+        const double r = s.layer_sum[l] / s.layer_cnt[l];
+        lo = std::min(lo, r);
+        hi = std::max(hi, r);
+    }
+    std::printf("%s: per-layer recall range: %.4f .. %.4f\n", tag, lo, hi);
+}
+
 int main(int argc, char ** argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "usage: %s <model.gguf> <text file> [n_tokens=256]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <model.gguf> <text file> [n_tokens=256] [n_decode=0]\n", argv[0]);
         return 1;
     }
-    const int n_probe = argc > 3 ? std::atoi(argv[3]) : 256;
+    const int n_probe   = argc > 3 ? std::atoi(argv[3]) : 256;
+    const int n_decode  = argc > 4 ? std::atoi(argv[4]) : 0;
 
     common_params params;
     params.model.path = argv[1];
@@ -154,66 +240,43 @@ int main(int argc, char ** argv) {
                  st.x.size(), st.topk.size(), (long long) n_tok, (long long) n_embd, (long long) n_expert, (long long) n_used, n_layer);
 
     // prediction for layer l+1 from layer l's router input; baseline: layer l's own actual routing
-    double sum_recall = 0, sum_top1 = 0, sum_reuse = 0;
-    int64_t n_eval = 0;
-    std::vector<double> layer_recall(n_layer, -1.0);
-    for (int l = 0; l + 1 < n_layer; ++l) {
-        if (st.x.count(l) == 0 || st.gate.count(l + 1) == 0 || st.topk.count(l + 1) == 0 || st.topk.count(l) == 0) {
-            continue;
-        }
-        const auto & x  = st.x.at(l);
-        const auto & g  = st.gate.at(l + 1);
-        const auto & a1 = st.topk.at(l + 1);
-        const auto & a0 = st.topk.at(l);
-        double lsum = 0;
-        const int64_t nx = (int64_t) x.size() / n_embd;
-        if (nx != (int64_t) a1.size() / n_used) continue;  // the last layer computes only the output tokens
-        for (int64_t t = 0; t < nx; ++t) {
-            std::vector<float> logits(n_expert);
-            for (int64_t e = 0; e < n_expert; ++e) {
-                float s = 0;
-                for (int64_t k = 0; k < n_embd; ++k) s += g[e * n_embd + k] * x[t * n_embd + k];
-                logits[e] = s;
-            }
-            std::vector<int> pred = top_n(logits.data(), n_expert, n_used);
-            std::set<int> actual(a1.begin() + t * n_used, a1.begin() + (t + 1) * n_used);
-            std::set<int> prev(a0.begin() + t * n_used, a0.begin() + (t + 1) * n_used);
-
-            int hit = 0, reuse = 0;
-            for (int e : pred) hit += actual.count(e);
-            for (int e : prev) reuse += actual.count(e);
-            const double recall = (double) hit / n_used;
-            const double top1 = actual.count(pred[0]) ? 1.0 : 0.0;
-            sum_recall += recall;
-            sum_top1   += top1;
-            sum_reuse  += (double) reuse / n_used;
-            lsum       += recall;
-            n_eval++;
-        }
-        layer_recall[l + 1] = lsum / nx;
-    }
-
-    if (n_eval == 0) {
+    std::printf("predictor: layer l router on layer l router input, scored against the actual top-%lld of layer l+1\n", (long long) n_used);
+    const probe_stats prefill = evaluate(st, n_layer);
+    print_stats("prefill", prefill, n_expert, n_used, n_layer);
+    if (prefill.n_eval == 0) {
         std::fprintf(stderr, "nothing to evaluate\n");
         return 1;
     }
-    std::printf("predictor: layer l router on layer l router input, scored against the actual top-%lld of layer l+1\n", (long long) n_used);
-    std::printf("token x layer pairs: %lld\n", (long long) n_eval);
-    std::printf("recall@%lld (mean fraction of the actual experts named by the prediction): %.4f\n", (long long) n_used, sum_recall / n_eval);
-    std::printf("top-1 hit (prediction's best expert is among the actual ones):           %.4f\n", sum_top1 / n_eval);
-    std::printf("baseline, random guess recall:                                           %.4f\n", (double) n_used / n_expert);
-    std::printf("baseline, reuse layer l's actual experts for layer l+1 (recall):         %.4f\n", sum_reuse / n_eval);
-    double lo = 1.0, hi = 0.0;
-    for (int l = 1; l < n_layer; ++l) {
-        if (layer_recall[l] < 0) continue;
-        lo = std::min(lo, layer_recall[l]);
-        hi = std::max(hi, layer_recall[l]);
+
+    if (n_decode > 0) {
+        const llama_vocab * vocab = llama_model_get_vocab(model);
+        const int n_vocab = llama_vocab_n_tokens(vocab);
+        probe_stats decode;
+
+        // the prompt decode above produced the first output token's logits
+        for (int i = 0; i < n_decode; ++i) {
+            const float * logits = llama_get_logits_ith(ctx, -1);
+            if (logits == nullptr) {
+                std::fprintf(stderr, "no logits at decode step %d\n", i);
+                return 1;
+            }
+            llama_token tok = 0;
+            for (int v = 1; v < n_vocab; ++v) {
+                if (logits[v] > logits[tok]) tok = v;
+            }
+
+            llama_batch one = llama_batch_get_one(&tok, 1);
+            if (llama_decode(ctx, one) != 0) {
+                std::fprintf(stderr, "decode failed at step %d\n", i);
+                return 1;
+            }
+
+            add_stats(decode, evaluate(st, n_layer));
+            st.x.clear();
+            st.topk.clear();
+        }
+        print_stats("decode ", decode, n_expert, n_used, n_layer);
     }
-    std::printf("per-layer recall range: %.4f .. %.4f\n", lo, hi);
-    std::printf("per-layer recall:");
-    for (int l = 1; l < n_layer; ++l) {
-        if (layer_recall[l] >= 0) std::printf(" %d:%.3f", l, layer_recall[l]);
-    }
-    std::printf("\n");
+
     return 0;
 }

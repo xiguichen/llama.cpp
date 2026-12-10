@@ -220,3 +220,57 @@ Env vars `LLAMA_EXPERT_*` are removed. Now:
 - iOS per-app limit in its docs is 6 GiB (8 GiB with Game Mode), not 8 GB. Our measured private memory is 4.0 GiB at 32 slots, 128K.
 - It uses Metal with `n_gpu_layers=999`. The expert cache is a CPU path (CPU buffer plus a CPU custom op), so expert matmuls would run on the CPU and split the graph. NOT tested; needs a Metal-aware design and a Mac or device.
 - `LlamaExtShim.cpp` declares MTP functions by C++ mangled name; in the fork they are in public `llama.h`, so the shim will likely fail to link and must go. ~1500 builds of API drift (b11557 to b13085) to re-check.
+
+## 10. Session 2026-12-10 (Linux VM): decode recall + prefetch sweep
+
+The work moved from `C:\code\llama.cpp` (Windows) to a Linux VM at `/content/llama.cpp`. The branch content is the same: `master` contains the merged fork branch (`9ef8b9dd4` plus the CI commits). Worktree is clean except for `tools/expert-probe/expert-probe.cpp` (decode mode, see 10.3).
+
+### 10.1 Machine and inputs
+- VM: 2 CPU cores, 12 GiB RAM, no swap, 106 GiB disk. `build/` is a Release build without tests.
+- Build: `cmake -B build -DCMAKE_BUILD_TYPE=Release -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DGGML_NATIVE=ON` then `cmake --build build --target llama-cli llama-expert-probe -j2`.
+- Model: `/content/models/qwen4-35b-a3b-q4km/` (Q4_K_M, 3 shards, 32.9 GB total). Shard 1 is metadata only.
+- References cloned from GitHub: `/content/refs/strata`, `/content/refs/magnitude`, `/content/refs/LlamaServer`. Use these paths instead of the old `C:\code\refs` paths.
+- The old Windows-only helper scripts (`build-probe.bat`, `measure-slots.ps1`) are not needed. Build and run directly on Linux.
+
+### 10.2 Decode-time router recall (handoff item 8.5.2)
+`llama-expert-probe <model> <text> <n_tokens> <n_decode>`: prefill `n_tokens`, then decode `n_decode` greedy tokens and score the same predictor on every decode step. Layers 0..38 are evaluated; the last layer has no successor.
+
+| prefill / decode | pairs | recall@8 | top-1 hit | reuse layer l |
+|---|---|---|---|---|
+| 32 / 16 | 1216 / 624 | 0.5706 / 0.5597 | 0.8331 / 0.8397 | 0.0362 / 0.0421 |
+| 64 / 32 | 2432 / 1248 | 0.5671 / 0.5954 | 0.8310 / 0.8438 | 0.0350 / 0.0332 |
+| 128 / 64 | 4864 / 2496 | 0.5716 / 0.5723 | 0.8388 / 0.8349 | 0.0342 / 0.0369 |
+
+Reading: decode-time recall is the same as prefill recall, about 0.57. It does not collapse after the prompt. Random is 0.031. So the predictor quality is not the reason prefetch is weak.
+
+### 10.3 Expert cache and prefetch sweep (16 greedy tokens)
+Setup: `-st -ub 1 -ctk q4_0 -ctv q4_0 -fa on -nr -t 2 --no-warmup --expert-cache-slots 32 --temp 0`, prompt `Explain hash tables.` 13,864 lookups. Output was compared with the no-cache run and is byte for byte the same (after stripping ANSI codes).
+
+| config | hit rate | queued | loaded in time | demand served by prefetch | loaded share |
+|---|---|---|---|---|---|
+| no prefetch | 63.1% | - | - | - | - |
+| cap 2 | 65.5% | 3432 | 850 | 352 | 24.8% |
+| cap 4 (default) | 66.0% | 6864 | 1955 | 427 | 28.5% |
+| cap 8 | 63.6% | 13728 | 3947 | 109 | 28.7% |
+
+Reading: cap 4 is still the best. More queued predictions do not help because only about 28% finish before the layer needs them, and cap 8 adds churn. This matches the earlier 32-token sweep (cap 4 best, about +2.6 points). The bottleneck is load-in-time, not prediction quality.
+
+Speed on this VM is 0.3-0.4 tok/s, both with and without the cache. It is not a useful comparison: 2 cores and a 33 GB mmap file. Keep using hit rate and output equality for tuning here.
+
+### 10.4 What is still open
+1. P3 (iOS memory budget from `os_proc_available_memory()`) is not started. It needs an Apple build and a device; the Linux VM cannot test it.
+2. The Metal problem is unchanged: the cache is a CPU buffer plus a CPU custom op, so a Metal graph with `n_gpu_layers=999` would split and run the expert matmuls on the CPU. A Metal-aware cache is the main blocker for LlamaServer.
+3. Two-layer lookahead (`STRATA_METAL_PREFETCH2`) was not implemented. Strata leaves it off by default for Qwen, so do not add it without a measurement that shows the one-layer window is too short on the target device.
+4. `tools/expert-probe/expert-probe.cpp` has the decode mode in the worktree; it is not committed. Re-run the probe after any change to the probe callback.
+
+### 10.5 Reproduce
+```sh
+PROBE=build/bin/llama-expert-probe
+MODEL=/content/models/qwen4-35b-a3b-q4km/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
+$PROBE "$MODEL" /tmp/opencode/prompt.txt 128 64
+
+build/bin/llama-cli -m "$MODEL" -p "Explain hash tables." -n 16 --temp 0 \
+  -st -ub 1 -ctk q4_0 -ctv q4_0 -fa on -nr -t 2 --no-warmup \
+  --expert-cache-slots 32
+```
+The cache and prefetch counters print from the `llama_expert_stream` destructor. A prompt without `-ub 1` needs more than 32 distinct experts in one batch and aborts.
