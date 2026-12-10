@@ -1,6 +1,6 @@
 # iOS expert prefetch for Qwen4 MoE models
 
-Status: P1 (expert slot cache) and P2 (router-predicted prefetch) are implemented on the CPU path. Results and the current state are in [HANDOFF.md](HANDOFF.md). P3, P4 and the Metal path are open.
+Status: P1 (expert slot cache) and P2 (router-predicted prefetch) are implemented on the CPU path. Results and the current state are in [HANDOFF.md](HANDOFF.md). P3, P4 and the Metal path are open; the Metal design is in [ios-metal-moe-cache.md](ios-metal-moe-cache.md).
 
 Target device: iPhone 17 Pro Max (12 GB RAM, A19 Pro, Metal GPU).
 

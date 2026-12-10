@@ -218,12 +218,12 @@ Env vars `LLAMA_EXPERT_*` are removed. Now:
 ### LlamaServer integration notes (repo cloned read-only at `C:\code\refs\LlamaServer`)
 - It links the OFFICIAL prebuilt xcframework pinned to `b11557` (`scripts/fetch-llama-xcframework.sh`, `.github/workflows/build.yml`, `project.yml`). Switching needs a fork workflow that runs `build-xcframework.sh` and publishes `llama-<tag>-xcframework.zip`, plus a `LLAMA_REPO` variable in the fetch script.
 - iOS per-app limit in its docs is 6 GiB (8 GiB with Game Mode), not 8 GB. Our measured private memory is 4.0 GiB at 32 slots, 128K.
-- It uses Metal with `n_gpu_layers=999`. The expert cache is a CPU path (CPU buffer plus a CPU custom op), so expert matmuls would run on the CPU and split the graph. NOT tested; needs a Metal-aware design and a Mac or device.
+- It uses Metal with `n_gpu_layers=999`. The fork's `llama_expert_stream` path is a CPU buffer plus a CPU custom op, so expert matmuls would run on the CPU and split the graph. The upstream `llama_moe_cache` path (device banks, host slot map, copy callback) does keep the matmuls on Metal, but it has no router-predicted read-ahead yet. See [ios-metal-moe-cache.md](ios-metal-moe-cache.md). NOT tested; needs a Mac or device.
 - `LlamaExtShim.cpp` declares MTP functions by C++ mangled name; in the fork they are in public `llama.h`, so the shim will likely fail to link and must go. ~1500 builds of API drift (b11557 to b13085) to re-check.
 
 ## 10. Session 2026-12-10 (Linux VM): decode recall + prefetch sweep
 
-The work moved from `C:\code\llama.cpp` (Windows) to a Linux VM at `/content/llama.cpp`. The branch content is the same: `master` contains the merged fork branch (`9ef8b9dd4` plus the CI commits). Worktree is clean except for `tools/expert-probe/expert-probe.cpp` (decode mode, see 10.3).
+The work moved from `C:\code\llama.cpp` (Windows) to a Linux VM at `/content/llama.cpp`. The branch content is the same: `master` contains the merged fork branch (`9ef8b9dd4` plus the CI commits). The decode probe change was committed in `f320c20c8`.
 
 ### 10.1 Machine and inputs
 - VM: 2 CPU cores, 12 GiB RAM, no swap, 106 GiB disk. `build/` is a Release build without tests.
@@ -259,9 +259,9 @@ Speed on this VM is 0.3-0.4 tok/s, both with and without the cache. It is not a 
 
 ### 10.4 What is still open
 1. P3 (iOS memory budget from `os_proc_available_memory()`) is not started. It needs an Apple build and a device; the Linux VM cannot test it.
-2. The Metal problem is unchanged: the cache is a CPU buffer plus a CPU custom op, so a Metal graph with `n_gpu_layers=999` would split and run the expert matmuls on the CPU. A Metal-aware cache is the main blocker for LlamaServer.
+2. The Metal path is designed in [ios-metal-moe-cache.md](ios-metal-moe-cache.md). The transport is the upstream `llama_moe_cache` (device banks), not the CPU `llama_expert_stream`. The device-independent prefetch planner is implemented and tested; the wiring into the copy callback, the async reader queue and the Metal test are open. This is still the main blocker for LlamaServer.
 3. Two-layer lookahead (`STRATA_METAL_PREFETCH2`) was not implemented. Strata leaves it off by default for Qwen, so do not add it without a measurement that shows the one-layer window is too short on the target device.
-4. `tools/expert-probe/expert-probe.cpp` has the decode mode in the worktree; it is not committed. Re-run the probe after any change to the probe callback.
+4. The decode mode of `tools/expert-probe/expert-probe.cpp` is committed in `f320c20c8`. Re-run the probe after any change to the probe callback.
 
 ### 10.5 Reproduce
 ```sh
@@ -274,3 +274,38 @@ build/bin/llama-cli -m "$MODEL" -p "Explain hash tables." -n 16 --temp 0 \
   --expert-cache-slots 32
 ```
 The cache and prefetch counters print from the `llama_expert_stream` destructor. A prompt without `-ub 1` needs more than 32 distinct experts in one batch and aborts.
+
+## 11. Session 2026-12-10 (later): Metal cache design and slot planner
+
+The design is in [ios-metal-moe-cache.md](ios-metal-moe-cache.md). This section records what was done and what
+was only designed.
+
+### 11.1 Done and tested on the Linux VM
+- Split the class-LRU slot map out of `src/llama-moe-cache.cpp` into `src/llama-moe-cache-lru.h`, so it can be
+  tested without a device.
+- Added prefetch planning to `moe_cache_lru`: `plan_prefetch`, `pinned`, `cold`, `prefetch_pending`,
+  `active_layer` and `n_reserve`. A prediction pins its slots until the demand plan of its layer, does not
+  update the CRF, and fills the coldest slot first. The demand plan evicts a wrong prediction before any used
+  expert, protects the active layer's selected slots, and stops the prediction from pinning the slots the next
+  demand needs.
+- Added `tests/test-moe-cache-lru.cpp`: basic cache behavior, a prefetch hit, a wrong prediction, the reserve
+  limit, active-layer protection, pins across layers, one prediction per layer, and 2000 randomized
+  demand/prefetch operations with a slot-map invariant check after every step.
+- Build: `cmake -B build-tests -DCMAKE_BUILD_TYPE=Release -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=ON -DGGML_NATIVE=ON`,
+  then `cmake --build build-tests --target test-moe-cache-lru -j2`, then `./build-tests/bin/test-moe-cache-lru`.
+  The test also passes under ASan/UBSan. The `llama` target still builds with the extracted header.
+
+### 11.2 Not done
+- `plan_prefetch` is not called by `llama_moe_cache` yet. The wiring needs a GPU to test.
+- `moe_cache_reader` still has only the blocking `upload()`. The async `queue()` and the batch completion event are
+  designed but not written.
+- The next-layer router and top-k node is not added to `build_moe_ffn` for `moe_cache`.
+- No Apple build. The Metal `MUL_MAT_ID` bank and shared-buffer read-ahead are untested.
+- `scripts/moe-cache-tune.py` still mirrors the demand-only planner. It stays valid for demand-only tuning; it
+  must follow `plan_prefetch` when the read-ahead is wired.
+
+### 11.3 Key design point
+The CPU path (`llama_expert_stream`) is the wrong transport for `n_gpu_layers=999`: its bank is on the CPU, so
+the expert matmuls are CPU matmuls. The upstream `llama_moe_cache` already puts the banks on the device and
+uploads through a copy callback. The Metal work is to add prediction/read-ahead to that cache, not to make the
+CPU cache device-aware.
