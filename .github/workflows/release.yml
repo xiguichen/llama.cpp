@@ -98,7 +98,7 @@ jobs:
   ios-xcode:
     needs: [check-release]
     if: ${{ needs.check-release.outputs.should_release == 'true' }}
-    runs-on: macos-26
+    runs-on: macos-26-intel
 
     steps:
       - name: Checkout code
