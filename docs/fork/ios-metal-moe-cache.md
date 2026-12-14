@@ -1,9 +1,9 @@
 # Metal expert cache for iOS
 
-Status: design, device-independent slot planner, and the prefetch path from the graph into `llama_moe_cache`
-is wired (default off). Uploads still use the synchronous reader, so this stage proves correctness and
-hit rate, not speed; the non-blocking reader queue and the Apple/device test are open. See
-[HANDOFF.md](HANDOFF.md) for the measured CPU-path results.
+Status: design, device-independent slot planner, and the prefetch path from the graph into
+`llama_moe_cache` with a non-blocking read-ahead queue (all default off). Compile-checked on the CPU
+backend with the pure planner tests; an Apple build, an end-to-end run and any speed number are still
+open. See [HANDOFF.md](HANDOFF.md) for the measured CPU-path results.
 
 ## 1. Goal
 
@@ -191,12 +191,15 @@ Do not switch LlamaServer to the fork until the iOS path is built and measured.
    synchronize as the selected ids; `moe_cache_predict_topk` (pure, tested) merges the per-token top-k and
    caps it. New context params `moe_cache_prefetch` / `moe_cache_prefetch_cap`, both default off. The
    read-ahead keeps `n_expert_used` slots free so the next demand plan always makes progress.
-2. **NEXT.** Add `queue()` and per-slot events to `moe_cache_reader`. Until then a prefetch fill blocks the
-   copy callback (`reader->upload`), so the pipeline is correct but not concurrent — expect little or no
-   speed gain, and measure hit rate, not tok/s, from this stage.
+2. **DONE (2026-12-14, device-untested).** `moe_cache_reader::queue()` starts the prefetch reads without
+   waiting and `flush()` uploads them at the start of the next layer's `copy()`, before its `plan()` reuses
+   the reserved slots. Slots are a pool: free, held by a read-ahead, or in flight after the bank upload;
+   an in-flight slot is synchronized before reuse. The read-ahead is capped at a quarter of the ring so the
+   demand path keeps the rest, and a range that does not fit is read through mmap when it is demanded.
+   `n_running` keeps a worker's late `state[i]` write from hitting a compacted list.
 3. **DONE.** Next-layer router and top-k behind a context param, default off.
-4. Add an integration test with the CPU backend as a fake device (or a Mac), so the plumbing is exercised
-   without Metal.
+4. **NEXT.** An integration test with the CPU backend as a fake device (or a Mac), so the plumbing — queue,
+   flush, slot reuse, failed-read fallback — is exercised without Metal. The pure LRU tests cannot reach it.
 5. Test on a Mac with Metal and a small MoE model (`--moe-cache-mib` plus the expert CPU override), then on
    the iPhone. The LlamaServer side is already wired (opt-in *Device expert cache* toggle, which sizes
    `moe_cache_size` from the KV plan); it does not set `moe_cache_prefetch` yet.

@@ -58,8 +58,12 @@ Use these local clones. Do not search GitHub through WebFetch again; the user as
 - `llama_moe_cache::copy` reads those logits with the same synchronize as the selected ids, ranks them with
   `moe_cache_predict_topk` (pure, unit-tested), calls `plan_prefetch(il+1)` with `n_reserve = n_expert_used`,
   and stages the fills through the existing upload path.
-- Not done: the reader has no non-blocking queue, so a prefetch blocks the callback (correct, not faster).
-  No Apple build or device test yet.
+- The reader now reads ahead: `queue()` dispatches the prefetch reads into the staging ring without
+  waiting, and `flush()` (start of the next layer's `copy()`, before its `plan()`) uploads them. The ring
+  is a slot pool (free / queued / in flight), the read-ahead is capped at a quarter of it, and a range
+  that does not fit falls back to mmap at demand time.
+- Not done: no Apple build, no end-to-end run and no device test. The reader has no test either — the next
+  step is a CPU-backend integration test (`docs/fork/ios-metal-moe-cache.md` §10).
 
 ## 5. Left to do
 

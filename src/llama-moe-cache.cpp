@@ -15,6 +15,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <deque>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -199,6 +200,7 @@ struct moe_cache_reader {
         const uint8_t * src;
         size_t          skew;   // of src in buf
         size_t          n;      // bytes uploaded
+        int32_t         slot;   // staging slot of buf, -1 if the piece reads through mmap
     };
 
     struct slot {
@@ -207,10 +209,23 @@ struct moe_cache_reader {
         bool                 busy;
     };
 
+    // a read that runs ahead of the demand of its layer
+    struct queued_piece {
+        ggml_tensor   * dst;      // the range the fill will be uploaded to
+        size_t          dst_offs;
+        const uint8_t * src;      // for the mmap fallback
+        size_t          n;
+        size_t          skew;     // of src in the slot
+        size_t          piece;    // index in pieces
+        int32_t         slot;
+    };
+
     struct stage {
         ggml_backend_buffer_ptr buf;
         std::vector<slot> slots;
-        size_t next = 0; // slot of the next piece
+        std::vector<queued_piece> queued; // read ahead, not yet uploaded to the bank
+        std::vector<int32_t> free_slots;  // hold no queued read and no upload in flight
+        std::deque<int32_t>  inflight;    // uploaded from, reused once the event completes
     };
 
     std::vector<file> files;
@@ -227,6 +242,8 @@ struct moe_cache_reader {
     std::vector<uint8_t> state; // of each piece: 0 = pending, 1 = read, 2 = failed
     size_t n_ready = 0;
     size_t n_taken = 0;
+    size_t n_running = 0; // pieces whose read is in flight, their state is written after it returns
+    size_t n_queued = 0; // pieces queued for a read-ahead, kept so that their index stays valid
     bool   stop    = false;
 
     moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends) {
@@ -287,6 +304,7 @@ struct moe_cache_reader {
             st.buf = std::move(buf);
             for (int32_t i = 0; i < n_slots; ++i) {
                 st.slots.push_back({ base + i*slot_size, ggml_backend_event_new(dev), false });
+                st.free_slots.push_back(i);
             }
         }
         for (int32_t i = 0; i < n_threads; ++i) {
@@ -391,13 +409,188 @@ struct moe_cache_reader {
                 return;
             }
             const size_t i = n_taken++;
+            n_running++;
             const piece p = pieces[i];
             lock.unlock();
             const bool res = read_piece(p);
             lock.lock();
             state[i] = res ? 1 : 2;
+            n_running--;
             cv_done.notify_all();
         }
+    }
+
+    // a slot for a read, or -1 when every slot is held by a read-ahead
+    // a slot whose upload is still in flight is synchronized before reuse
+    int32_t take_slot(stage & st, ggml_backend_t backend) {
+        if (!st.free_slots.empty()) {
+            const int32_t i = st.free_slots.back();
+            st.free_slots.pop_back();
+            return i;
+        }
+        if (!st.inflight.empty()) {
+            const int32_t i = st.inflight.front();
+            st.inflight.pop_front();
+            slot & s = st.slots[i];
+            if (s.event) {
+                ggml_backend_event_synchronize(s.event);
+            } else {
+                ggml_backend_synchronize(backend);
+            }
+            s.busy = false;
+            return i;
+        }
+        return -1;
+    }
+
+    // the upload from the slot is queued, the slot is reused once it completes
+    void use_slot(stage & st, ggml_backend_t backend, int32_t i) {
+        slot & s = st.slots[i];
+        if (s.event) {
+            ggml_backend_event_record(s.event, backend);
+        }
+        s.busy = true;
+        st.inflight.push_back(i);
+    }
+
+    // append a batch at the dispatch boundary; the tail past n_ready never got a slot and
+    // was uploaded through mmap, so no worker may see it
+    size_t append(const std::vector<piece> & batch) {
+        std::lock_guard<std::mutex> lock(mutex);
+        pieces.resize(n_ready);
+        state.resize(n_ready);
+        const size_t base = pieces.size();
+        pieces.insert(pieces.end(), batch.begin(), batch.end());
+        state.insert(state.end(), batch.size(), 0);
+        return base;
+    }
+
+    // hand a whole batch to the workers at once, for a read-ahead
+    size_t dispatch(const std::vector<piece> & batch) {
+        const size_t base = append(batch);
+        std::lock_guard<std::mutex> lock(mutex);
+        n_ready = base + batch.size();
+        cv_work.notify_all();
+        return base;
+    }
+
+    bool wait_read(size_t i) {
+        std::unique_lock<std::mutex> lock(mutex);
+        cv_done.wait(lock, [&] { return state[i] != 0; });
+        return state[i] == 1;
+    }
+
+    void read_failed() {
+        if (ok) {
+            LLAMA_LOG_WARN("%s: direct I/O read failed, reading the experts through mmap from now on\n", __func__);
+            ok = false;
+        }
+    }
+
+    // drop the piece states once every read has returned and every read-ahead is uploaded.
+    // A piece that was appended for a slot that never came free was uploaded through mmap and
+    // stays past n_ready, so only the running reads keep the list alive.
+    void compact() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (n_queued != 0 || n_running != 0) {
+            return;
+        }
+        pieces.clear();
+        state.clear();
+        n_taken = 0;
+        n_ready = 0;
+    }
+
+    // the aligned pieces of a range, one per staging slot; a range at the end of a mapping is truncated
+    template <typename F>
+    static void pieces_of(const file & f, const range & r, size_t done, F && piece_of) {
+        const size_t offs   = (r.src - f.addr) + done;
+        const size_t skew   = offs & (f.align - 1);
+        const size_t n      = std::min(r.size - done, slot_size - skew);
+        const size_t n_read = GGML_PAD(skew + n, f.align);
+        const size_t start  = offs - skew;
+        piece_of(f.fd, start, n_read, std::min(n_read, f.size - start), f.align,
+                 r.dst, r.offs + done, r.src + done, skew, n);
+    }
+
+    // start reading the ranges ahead of their demand, without waiting for the read
+    void queue(ggml_backend_t backend, const std::vector<range> & ranges) {
+        const auto it = stages.find(backend);
+        if (!ok || it == stages.end()) {
+            for (const range & r : ranges) {
+                ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
+            }
+            return;
+        }
+        stage & st = it->second;
+        compact();
+
+        std::vector<piece> batch;
+        const size_t first = st.queued.size();
+        // keep three quarters of the ring for the demand of this layer, the read-ahead is a guess
+        const size_t max_queued = std::max<size_t>(1, st.slots.size()/4);
+        for (const range & r : ranges) {
+            const file * f = find(r.src, r.size);
+            if (f == nullptr) {
+                ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
+                continue;
+            }
+            for (size_t done = 0; done < r.size; ) {
+                if (batch.size() >= max_queued) {
+                    // the ring is kept for the demand, this range is read through mmap when it is needed
+                    ggml_backend_tensor_set_async(backend, r.dst, r.src + done, r.offs + done, r.size - done);
+                    break;
+                }
+                const int32_t slot = take_slot(st, backend);
+                if (slot < 0) {
+                    ggml_backend_tensor_set_async(backend, r.dst, r.src + done, r.offs + done, r.size - done);
+                    break;
+                }
+                pieces_of(*f, r, done, [&](native_file fd, size_t start, size_t n_read, size_t n_need,
+                            size_t align, ggml_tensor * dst, size_t dst_offs, const uint8_t * src,
+                            size_t skew, size_t n) {
+                    batch.push_back({ fd, start, n_read, n_need, align, st.slots[slot].data,
+                                      dst, dst_offs, src, skew, n, slot });
+                });
+                const piece & p = batch.back();
+                st.queued.push_back({ p.dst, p.dst_offs, p.src, p.n, p.skew, 0, slot });
+                ++n_queued;
+                done += p.n;
+            }
+        }
+        if (batch.empty()) {
+            return;
+        }
+        const size_t base = dispatch(batch);
+        // the queued entries were appended in batch order, so the i-th one is piece base + i
+        for (size_t i = first; i < st.queued.size(); ++i) {
+            st.queued[i].piece = base + (i - first);
+        }
+    }
+
+    // upload the read-ahead of a layer before its plan() runs: the plan reuses the slots that
+    // plan_prefetch reserved, and the slot map already names them as cached
+    void flush(ggml_backend_t backend) {
+        const auto it = stages.find(backend);
+        if (it == stages.end() || it->second.queued.empty()) {
+            return;
+        }
+        stage & st = it->second;
+        std::vector<queued_piece> q;
+        q.swap(st.queued);
+        for (const queued_piece & qp : q) {
+            if (wait_read(qp.piece)) {
+                ggml_backend_tensor_set_async(backend, qp.dst, st.slots[qp.slot].data + qp.skew, qp.dst_offs, qp.n);
+                use_slot(st, backend, qp.slot);
+                bytes += qp.n;
+            } else {
+                read_failed();
+                ggml_backend_tensor_set_async(backend, qp.dst, qp.src, qp.dst_offs, qp.n);
+                st.free_slots.push_back(qp.slot);
+            }
+        }
+        n_queued -= q.size();
+        compact();
     }
 
     // the ranges outside of the mappings with direct I/O are uploaded from their source
@@ -410,9 +603,9 @@ struct moe_cache_reader {
             return;
         }
         stage & st = it->second;
+        compact();
 
-        // the workers are idle between uploads
-        pieces.clear();
+        std::vector<piece> batch;
         for (const range & r : ranges) {
             const file * f = find(r.src, r.size);
             if (f == nullptr) {
@@ -420,66 +613,56 @@ struct moe_cache_reader {
                 continue;
             }
             for (size_t done = 0; done < r.size; ) {
-                const size_t offs   = (r.src - f->addr) + done;
-                const size_t skew   = offs & (f->align - 1);
-                const size_t n      = std::min(r.size - done, slot_size - skew);
-                const size_t n_read = GGML_PAD(skew + n, f->align);
-                const size_t start  = offs - skew;
-                pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, r.dst, r.offs + done, r.src + done, skew, n });
-                done += n;
+                pieces_of(*f, r, done, [&](native_file fd, size_t start, size_t n_read, size_t n_need,
+                            size_t align, ggml_tensor * dst, size_t dst_offs, const uint8_t * src,
+                            size_t skew, size_t n) {
+                    batch.push_back({ fd, start, n_read, n_need, align, nullptr,
+                                      dst, dst_offs, src, skew, n, -1 });
+                });
+                done += batch.back().n;
             }
         }
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            state.assign(pieces.size(), 0);
-            n_ready = 0;
-            n_taken = 0;
+        if (batch.empty()) {
+            return;
         }
+
+        // the pieces are in the list before their slot, the workers read [n_taken, n_ready) only
+        const size_t base = append(batch);
 
         // keep up to n_slots reads in flight, a slot is reused once the upload from it is done
         size_t n_disp = 0;
-        for (size_t i = 0; i < pieces.size(); ++i) {
-            while (ok && n_disp < pieces.size() && n_disp < i + st.slots.size()) {
-                slot & s = st.slots[(st.next + n_disp) % st.slots.size()];
-                if (s.busy) {
-                    if (s.event) {
-                        ggml_backend_event_synchronize(s.event);
-                    } else {
-                        ggml_backend_synchronize(backend);
-                    }
-                    s.busy = false;
+        for (size_t i = 0; i < batch.size(); ++i) {
+            while (ok && n_disp < batch.size() && n_disp < i + st.slots.size()) {
+                const int32_t slot = take_slot(st, backend);
+                if (slot < 0) {
+                    break;
                 }
-                pieces[n_disp].buf = s.data;
+                pieces[base + n_disp].buf  = st.slots[slot].data;
+                pieces[base + n_disp].slot = slot;
                 {
                     std::lock_guard<std::mutex> lock(mutex);
-                    n_ready = ++n_disp;
+                    n_ready = base + ++n_disp;
                 }
                 cv_work.notify_one();
             }
 
-            const piece & p = pieces[i];
-            if (p.buf != nullptr) {
-                std::unique_lock<std::mutex> lock(mutex);
-                cv_done.wait(lock, [&] { return state[i] != 0; });
-                if (state[i] == 2 && ok) {
-                    LLAMA_LOG_WARN("%s: direct I/O read failed, reading the experts through mmap from now on\n", __func__);
-                    ok = false;
-                }
+            const piece & p = pieces[base + i];
+            if (p.buf == nullptr) {
+                // no slot for this read, it goes through mmap
+                ggml_backend_tensor_set_async(backend, p.dst, p.src, p.dst_offs, p.n);
+                continue;
             }
-            if (p.buf != nullptr && state[i] == 1) {
+            if (wait_read(base + i)) {
                 ggml_backend_tensor_set_async(backend, p.dst, p.buf + p.skew, p.dst_offs, p.n);
-                slot & s = st.slots[(st.next + i) % st.slots.size()];
-                if (s.event) {
-                    ggml_backend_event_record(s.event, backend);
-                }
-                s.busy = true;
+                use_slot(st, backend, p.slot);
                 bytes += p.n;
             } else {
+                read_failed();
                 ggml_backend_tensor_set_async(backend, p.dst, p.src, p.dst_offs, p.n);
+                st.free_slots.push_back(p.slot);
             }
         }
-
-        st.next = (st.next + n_disp) % st.slots.size();
+        compact();
     }
 };
 
@@ -1314,6 +1497,12 @@ struct llama_moe_cache::impl {
         ggml_backend_synchronize(backend);
         l.predict = nullptr;
 
+        // the read-ahead of this layer ran while the previous layer computed; upload it before plan()
+        // reuses the slots that plan_prefetch reserved, and before the slot map names them as cached
+        if (reader) {
+            reader->flush(backend);
+        }
+
         if (trace != nullptr) {
             write_trace(il, n_used);
         }
@@ -1343,7 +1532,8 @@ struct llama_moe_cache::impl {
 
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
         size_t bytes = 0;
-        auto stage_fills = [&](const layer & lay, const std::vector<moe_cache_lru::fill> & to_fill) {
+        auto stage_fills = [&](const layer & lay, const std::vector<moe_cache_lru::fill> & to_fill,
+                               std::vector<moe_cache_reader::range> & out) {
             for (size_t ip = 0; ip < lay.experts.size(); ++ip) {
                 const ggml_tensor * w    = lay.experts[ip];
                 ggml_tensor       * bank = g.banks[ip];
@@ -1356,7 +1546,7 @@ struct llama_moe_cache::impl {
                     }
                     const uint8_t * src = (const uint8_t *) w->data + to_fill[i].expert*expert_size;
                     if (use_reader) {
-                        uploads.push_back({ bank, to_fill[i].slot*expert_size, src, n*expert_size });
+                        out.push_back({ bank, to_fill[i].slot*expert_size, src, n*expert_size });
                     } else {
                         ggml_backend_tensor_set_async(backend, bank, src, to_fill[i].slot*expert_size, n*expert_size);
                     }
@@ -1373,21 +1563,26 @@ struct llama_moe_cache::impl {
                 }
             }
         };
-        stage_fills(l, fills);
+        stage_fills(l, fills, uploads);
 
         // read the experts predicted for the next layer ahead of its demand plan. The planner keeps n_used slots
         // free there, so the demand plan of that layer still makes progress even if the prediction is wrong.
         std::vector<moe_cache_lru::fill> pf_fills;
+        std::vector<moe_cache_reader::range> pf_uploads;
         if (predict != nullptr && prefetch) {
             const int32_t il_next = il + 1;
             const int32_t cap = prefetch_cap > 0 ? prefetch_cap : std::min<int32_t>(4, std::max<int32_t>(1, g.lru.n_slots/2));
             std::vector<int32_t> predicted;
             moe_cache_predict_topk(predict_logits.data(), predict_logits.size() / (size_t) n_tokens, n_tokens, n_used, cap, predicted);
             if (!predicted.empty() && g.lru.plan_prefetch(il_next, predicted.data(), predicted.size(), n_used, pf_fills) && !pf_fills.empty()) {
-                stage_fills(layers[il_next], pf_fills);
+                stage_fills(layers[il_next], pf_fills, pf_uploads);
             }
         }
 
+        // start the read-ahead first, then wait for this layer's own misses
+        if (reader && !pf_uploads.empty()) {
+            reader->queue(backend, pf_uploads);
+        }
         if (!uploads.empty()) {
             reader->upload(backend, uploads);
             uploads.clear();
