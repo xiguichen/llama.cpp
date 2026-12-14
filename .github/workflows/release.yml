@@ -1,7 +1,9 @@
 name: Release
 
-# Fork-only: this workflow builds and releases only the iOS XCFramework.
+# Fork-only: builds the iOS XCFramework and publishes the release.
 # Every other workflow in this fork is disabled, see the *.yml.disabled files.
+# Assets: llama-<tag>-xcframework.zip, its .sha256, and VERSION (the tag of the
+# latest release), so consumers can follow the latest build without the API.
 
 on:
   workflow_dispatch: # allows manual triggering
@@ -10,21 +12,26 @@ on:
         description: 'Create new release'
         required: true
         type: boolean
+        default: true
   push:
     branches:
       - master
     paths: [
       '.github/workflows/release.yml',
+      '.github/actions/get-tag-name/action.yml',
+      'build-xcframework.sh',
       '**/CMakeLists.txt',
       '**/.cmake',
       '**/*.h',
       '**/*.hpp',
       '**/*.c',
+      '**/*.cc',
       '**/*.cpp',
       '**/*.cu',
       '**/*.cuh',
       '**/*.swift',
       '**/*.m',
+      '**/*.mm',
       '**/*.metal',
       '**/*.comp',
       '**/*.glsl'
@@ -39,6 +46,7 @@ env:
   GH_TOKEN: ${{ github.token }}
   BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
 
+# note: run this workflow one at a time for better cache reuse
 concurrency:
   group: release
   queue: max
@@ -58,17 +66,27 @@ jobs:
       - id: check
         env:
           COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          CREATE_RELEASE: ${{ inputs.create_release }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            echo "should_release=true" >> $GITHUB_OUTPUT
-          elif [[ "${{ github.event_name }}" == "push" && "${{ github.ref }}" == "refs/heads/master" ]]; then
-            if echo "$COMMIT_MESSAGE" | grep -q '\[no release\]'; then
-              echo "should_release=false" >> $GITHUB_OUTPUT
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            if [[ "$REF" != "refs/heads/master" ]]; then
+              echo "Releases are only built from master, this run is on $REF"
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+            elif [[ "$CREATE_RELEASE" == "true" ]]; then
+              echo "should_release=true" >> "$GITHUB_OUTPUT"
             else
-              echo "should_release=true" >> $GITHUB_OUTPUT
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+            fi
+          elif [[ "$EVENT_NAME" == "push" && "$REF" == "refs/heads/master" ]]; then
+            if echo "$COMMIT_MESSAGE" | grep -q '\[no release\]'; then
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "should_release=true" >> "$GITHUB_OUTPUT"
             fi
           else
-            echo "should_release=false" >> $GITHUB_OUTPUT
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Clone
@@ -77,7 +95,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
-          ssh-key: ${{ secrets.DEPLOY_KEY_RELEASE }}
+          fetch-tags: true
 
       - name: Determine tag name
         if: ${{ steps.check.outputs.should_release == 'true' }}
@@ -89,16 +107,21 @@ jobs:
         run: |
           TAG="${{ steps.tag.outputs.name }}"
           if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null 2>&1; then
-            echo "Tag ${TAG} already exists, skipping creation"
+            if [[ "$(git rev-list -n1 "${TAG}")" != "$(git rev-parse HEAD)" ]]; then
+              echo "ERROR: tag ${TAG} already exists at another commit" >&2
+              exit 1
+            fi
+            echo "Tag ${TAG} already exists at this commit, skipping creation"
           else
             git tag "${TAG}"
             git push origin "${TAG}"
           fi
 
-  ios-xcode:
+  ios-xcframework:
     needs: [check-release]
     if: ${{ needs.check-release.outputs.should_release == 'true' }}
     runs-on: macos-26-intel
+    timeout-minutes: 300
 
     steps:
       - name: Checkout code
@@ -109,43 +132,166 @@ jobs:
       - name: Setup Xcode
         run: |
           sudo xcode-select -s /Applications/Xcode_26.4.app
+          xcodebuild -version
 
-      - name: Build
+      - name: Build iOS XCFramework
         id: cmake_build
+        env:
+          # LlamaServer targets iOS 16.0, so the framework must not require more.
+          IOS_MIN_OS_VERSION: "16.0"
         run: |
-          sysctl -a
-          cmake -B build -G Xcode \
-            -DGGML_METAL_EMBED_LIBRARY=ON \
-            -DLLAMA_OPENSSL=OFF \
-            -DLLAMA_BUILD_APP=OFF \
-            -DLLAMA_BUILD_EXAMPLES=OFF \
-            -DLLAMA_BUILD_TOOLS=OFF \
-            -DLLAMA_BUILD_TESTS=OFF \
-            -DLLAMA_BUILD_SERVER=OFF \
-            -DCMAKE_SYSTEM_NAME=iOS \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 \
-            -DCMAKE_XCODE_ATTRIBUTE_DEVELOPMENT_TEAM=ggml
-          cmake --build build --config Release -j $(sysctl -n hw.logicalcpu) -- CODE_SIGNING_ALLOWED=NO
+          ./build-xcframework.sh ios-device ios-sim
 
-      - name: xcodebuild for swift package
-        id: xcodebuild
+      - name: Verify XCFramework
         run: |
-          # note: only macos and ios-device due to long build time
-          # ref: https://github.com/ggml-org/llama.cpp/pull/27252
-          ./build-xcframework.sh macos ios-device
+          FW="build-apple/llama.xcframework"
 
-      - name: Build Xcode project
-        run: xcodebuild -project examples/llama.swiftui/llama.swiftui.xcodeproj -scheme llama.swiftui -sdk iphoneos CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= -destination 'generic/platform=iOS' FRAMEWORK_FOLDER_PATH=./build-ios build
+          for slice in ios-arm64 ios-arm64_x86_64-simulator; do
+            if [[ ! -d "$FW/$slice/llama.framework" ]]; then
+              echo "ERROR: missing slice '$slice', found:" >&2
+              ls -1 "$FW" >&2
+              exit 1
+            fi
+          done
+
+          # LlamaServer links these MTP helpers; a rename breaks the consumer.
+          BIN="$FW/ios-arm64/llama.framework/llama"
+          for sym in \
+            _llama_set_embeddings_nextn \
+            _llama_get_embeddings_nextn \
+            _llama_get_embeddings_nextn_ith \
+            _llama_get_ctx_other \
+            _llama_model_n_layer_nextn; do
+            if ! nm -gU "$BIN" | grep -q " ${sym}$"; then
+              echo "ERROR: $sym is not exported by the iOS device slice" >&2
+              exit 1
+            fi
+          done
+
+          MIN_IOS=$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$FW/ios-arm64/llama.framework/Info.plist")
+          echo "MinimumOSVersion: $MIN_IOS"
+          if [[ "$MIN_IOS" != "16.0" ]]; then
+            echo "ERROR: expected MinimumOSVersion 16.0, got $MIN_IOS" >&2
+            exit 1
+          fi
+
+      - name: Build llama.swiftui example (device and simulator)
+        run: |
+          # Smoke test: link the XCFramework into a real app target.
+          xcodebuild -project examples/llama.swiftui/llama.swiftui.xcodeproj -scheme llama.swiftui -sdk iphoneos CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= -destination 'generic/platform=iOS' build
+          xcodebuild -project examples/llama.swiftui/llama.swiftui.xcodeproj -scheme llama.swiftui -sdk iphonesimulator CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= -destination 'generic/platform=iOS Simulator' build
 
       - name: Pack artifacts
         id: pack_artifacts
         run: |
           # Zip file is required for Swift Package Manager, which does not support tar.gz for binary targets.
           # For more details, see https://developer.apple.com/documentation/xcode/distributing-binary-frameworks-as-swift-packages
-          zip -r -y llama-${{ needs.check-release.outputs.tag_name }}-xcframework.zip build-apple/llama.xcframework
+          ZIP="llama-${{ needs.check-release.outputs.tag_name }}-xcframework.zip"
+          zip -r -y "$ZIP" build-apple/llama.xcframework
+          shasum -a 256 "$ZIP" | tee "$ZIP.sha256"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
         with:
-          path: llama-${{ needs.check-release.outputs.tag_name }}-xcframework.zip
-          archive: false
+          name: xcframework
+          path: |
+            llama-${{ needs.check-release.outputs.tag_name }}-xcframework.zip
+            llama-${{ needs.check-release.outputs.tag_name }}-xcframework.zip.sha256
+
+  publish:
+    needs: [check-release, ios-xcframework]
+    if: ${{ needs.check-release.outputs.should_release == 'true' }}
+    runs-on: ubuntu-latest
+
+    permissions:
+      actions: read
+      contents: write # for creating the release
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Clone
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Download artifacts
+        id: download-artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: xcframework
+          path: ./artifact
+
+      - name: Verify and stage artifacts
+        id: stage
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          mv -v artifact/*.zip artifact/*.sha256 release/
+          cd release
+          sha256sum -c ./*.sha256
+          echo "${{ needs.check-release.outputs.tag_name }}" > VERSION
+
+      - name: Attest release artifacts
+        id: attest
+        uses: actions/attest@v4
+        with:
+          subject-path: 'release/*.zip'
+
+      - name: Write release notes
+        id: notes
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.check-release.outputs.tag_name }}"
+          SHA="${{ github.sha }}"
+          ZIP="llama-${TAG}-xcframework.zip"
+          SUM="$(cut -d' ' -f1 "release/${ZIP}.sha256")"
+          BASE="https://github.com/${{ github.repository }}/releases/download/${TAG}"
+
+          {
+            echo '<details open>'
+            echo
+            git log -1 --format=%B "$SHA"
+            echo
+            echo '</details>'
+            echo
+            echo 'Unofficial iOS build of this fork of ggml-org/llama.cpp. Minimum iOS 16.0. Slices: device arm64, simulator arm64 + x86_64.'
+            echo
+            echo "- Tag: \`${TAG}\`"
+            echo "- Commit: ${SHA}"
+            echo "- SHA-256: \`${SUM}\`"
+            echo
+            echo '**iOS:**'
+            echo "- [${ZIP}](${BASE}/${ZIP})"
+            echo "- [VERSION](${BASE}/VERSION) (tag of the latest release)"
+            echo "- [SHA-256](${BASE}/${ZIP}.sha256)"
+            echo
+            echo "**Attestations:**"
+            echo "- <${{ steps.attest.outputs.attestation-url }}>"
+          } > release-notes.md
+
+          cat release-notes.md
+
+      - name: Create or update release
+        id: release
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.check-release.outputs.tag_name }}"
+          SHA="${{ github.sha }}"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "llama.cpp iOS $TAG" --notes-file release-notes.md --latest
+            gh release upload "$TAG" release/* --clobber
+          else
+            TARGET_ARGS=()
+            if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null 2>&1; then
+              TARGET_ARGS=(--target "$SHA")
+            fi
+            gh release create "$TAG" release/* \
+              --title "llama.cpp iOS $TAG" \
+              --notes-file release-notes.md \
+              --latest \
+              "${TARGET_ARGS[@]}"
+          fi

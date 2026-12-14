@@ -8,7 +8,7 @@ Run `Qwen/Qwen4-35B-A3B` (MoE, 256 experts per layer, 8 active per token, 40 lay
 
 - Reply to the user in Simplified Chinese. Code, paths, commands, commit messages and docs stay in English.
 - Only iOS-relevant changes. Desktop, CUDA, Vulkan and server work is out of scope unless iOS needs it.
-- The iPhone app repo `git@github.com:xiguichen/LlamaServer.git` keeps using official llama.cpp until the iOS path is tested. Do not change it yet.
+- The iPhone app repo `git@github.com:xiguichen/LlamaServer.git` consumes this fork's iOS releases (`LLAMA_TAG=latest`); see [releasing.md](releasing.md).
 
 ## 2. Repository state
 
