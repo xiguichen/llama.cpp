@@ -62,6 +62,8 @@ Use these local clones. Do not search GitHub through WebFetch again; the user as
   waiting, and `flush()` (start of the next layer's `copy()`, before its `plan()`) uploads them. The ring
   is a slot pool (free / queued / in flight), the read-ahead is capped at a quarter of it, and a range
   that does not fit falls back to mmap at demand time.
+- The cache stats also log every 4096 `copy()` calls (about 100 decode tokens on this 40-layer model), not
+  only at unload, so a device test can read the hit rate and `read ahead` count while it runs.
 - Not done: no Apple build, no end-to-end run and no device test. The reader has no test either — the next
   step is a CPU-backend integration test (`docs/fork/ios-metal-moe-cache.md` §10).
 

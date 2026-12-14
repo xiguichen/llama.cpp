@@ -867,6 +867,8 @@ struct llama_moe_cache::impl {
         llama_moe_cache_scales scales;
     };
 
+    size_t stats_calls = 0; // copy() calls since the last periodic log_stats()
+
     struct stats {
         size_t hits   = 0;
         size_t misses = 0;
@@ -1589,6 +1591,12 @@ struct llama_moe_cache::impl {
         }
 
         stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
+        // log while the model runs, not only at unload, so a device test can read the hit rate.
+        // copy() runs once per cached layer per ubatch: about 100 decode tokens on a 40-layer model.
+        if (++stats_calls >= 4096) {
+            stats_calls = 0;
+            log_stats();
+        }
         st.hits   += n_hit;
         st.misses += fills.size() + cpu.size();
         st.cpu    += cpu.size();
