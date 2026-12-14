@@ -48,6 +48,19 @@ Use these local clones. Do not search GitHub through WebFetch again; the user as
    - Magnitude (`seismic/io/src/`): due reads and read-ahead reads are separated, read-ahead is limited by a per-device "knee" depth. Its Apple direct-IO code is gated on `target_os = "macos"`, so iOS falls into the generic branch.
 6. Updated the design doc: corrected the earlier claim that "plain LRU is wrong" (it was based on the CUDA path only; withdrawn). Current recommendation is the Strata Metal design.
 
+## 4.4 Metal MoE cache: prefetch wired, uploads still synchronous (2026-12-14)
+
+- New `llama_context_params.moe_cache_prefetch` / `.moe_cache_prefetch_cap` (default off), plumbed through
+  `llama_cparams` into `llama_moe_cache`.
+- `llm_graph_context::build_moe_ffn` builds the next cached MoE layer's router logits from this layer's
+  expert input (a normal GPU matmul, `n_tokens*n_expert_used <= slots`), expands it before the slot lookup,
+  and hands it to `llama_moe_cache::build_lookup`.
+- `llama_moe_cache::copy` reads those logits with the same synchronize as the selected ids, ranks them with
+  `moe_cache_predict_topk` (pure, unit-tested), calls `plan_prefetch(il+1)` with `n_reserve = n_expert_used`,
+  and stages the fills through the existing upload path.
+- Not done: the reader has no non-blocking queue, so a prefetch blocks the callback (correct, not faster).
+  No Apple build or device test yet.
+
 ## 5. Left to do
 
 **Design requirement (user, 2026-12-08): the expert loading must be a pipeline.** Data is prefetched before the layer needs it, not loaded when it is first demanded. Concretely: while layer l computes, the experts that layer l+1 is predicted to route to are already being read (router prediction from layer l's FFN input, as Strata does in `ExpertStream::finish_layer` / `ahead`). Demand misses are the fallback, not the normal path. The upstream `llama-moe-cache` (see item 4) only uploads on demand, so it does not meet this requirement by itself. Any use of it needs a prefetch stage added.

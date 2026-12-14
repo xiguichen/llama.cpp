@@ -43,17 +43,27 @@ public:
     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
     // cpu_share is the share of the misses computed on the CPU instead of uploaded
     // when the mmap'd experts do not fit in the RAM, the uploaded experts are read from the model files with direct I/O instead of through mmap
-    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share);
+    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share,
+            bool prefetch = false, int32_t prefetch_cap = 0);
     ~llama_moe_cache();
 
     // the experts of w in the cache, nullptr if w is not cached
     ggml_tensor * get_experts(const ggml_tensor * w) const;
 
+    // the layer reads its experts from the cache, and whether the next layer's experts are read ahead
+    bool caches(int32_t il) const;
+    bool prefetch_enabled() const;
+    // slots per layer of the layer's group, 0 if not cached; a ubatch wider than this does not use the cache
+    int32_t slots(int32_t il) const;
+
     // the graph of a MoE layer, built by llm_graph_context::build_moe_ffn in two steps:
 
     // 1. the lookup of the selected experts in the cache, built after the expert input and before the expert matmuls
     //    returns no slots if the layer does not read its experts from the cache for this ubatch
-    llama_moe_cache_lookup build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const;
+    //    predict is the next layer's router applied to this layer's expert input, [n_expert, n_tokens], or nullptr;
+    //    it must be expanded in the graph before this call, so that the copy callback can read it ahead of the demand
+    llama_moe_cache_lookup build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts,
+            ggml_tensor * predict = nullptr) const;
 
     // 2. the experts of a layer with slots, from the cache and from the host experts: [n_embd, n_expert_used, n_tokens]
     // calls build synchronously; does not retain user_data

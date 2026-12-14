@@ -1,7 +1,9 @@
 # Metal expert cache for iOS
 
-Status: design and device-independent slot planner. The prefetch wiring into `llama_moe_cache` and any
-Apple build or device test are still open. See [HANDOFF.md](HANDOFF.md) for the measured CPU-path results.
+Status: design, device-independent slot planner, and the prefetch path from the graph into `llama_moe_cache`
+is wired (default off). Uploads still use the synchronous reader, so this stage proves correctness and
+hit rate, not speed; the non-blocking reader queue and the Apple/device test are open. See
+[HANDOFF.md](HANDOFF.md) for the measured CPU-path results.
 
 ## 1. Goal
 
@@ -132,6 +134,9 @@ On iOS, if the bank slot is a shared Metal buffer, the reader can `pread` direct
 `bank->data + slot*expert_size`. That removes the staging copy. Keep the staging path for backends whose
 bank is not host addressable (macOS with a discrete GPU, CUDA, Vulkan).
 
+This queue is the one open item above: `copy()` currently passes the prefetched ranges to the demand
+`upload()`, which waits for every read, so a read-ahead is only correct, not concurrent.
+
 ## 7. Budget
 
 The cache size is set by `llama_context_params.moe_cache_size` (currently `--moe-cache-mib`). It covers the
@@ -181,10 +186,18 @@ Do not switch LlamaServer to the fork until the iOS path is built and measured.
 
 ## 10. Next steps
 
-1. Wire `plan_prefetch` into `llama_moe_cache::copy` and add an integration test with the CPU backend as a
-   fake device (or a Mac).
-2. Add `queue()` and per-slot events to `moe_cache_reader`.
-3. Add the next-layer router and top-k to `build_moe_ffn` behind a new context param, default off.
-4. Test on a Mac with Metal and a small MoE model (`--moe-cache-mib` plus the expert CPU override), then on
-   the iPhone.
-5. Replace the fixed cache size in LlamaServer with the `os_proc_available_memory()` budget (P3).
+1. **DONE (2026-12-14, device-untested).** `plan_prefetch` is called from `llama_moe_cache::copy`; the next
+   layer's router logits are built in `build_moe_ffn` as a normal GPU matmul and read with the same
+   synchronize as the selected ids; `moe_cache_predict_topk` (pure, tested) merges the per-token top-k and
+   caps it. New context params `moe_cache_prefetch` / `moe_cache_prefetch_cap`, both default off. The
+   read-ahead keeps `n_expert_used` slots free so the next demand plan always makes progress.
+2. **NEXT.** Add `queue()` and per-slot events to `moe_cache_reader`. Until then a prefetch fill blocks the
+   copy callback (`reader->upload`), so the pipeline is correct but not concurrent — expect little or no
+   speed gain, and measure hit rate, not tok/s, from this stage.
+3. **DONE.** Next-layer router and top-k behind a context param, default off.
+4. Add an integration test with the CPU backend as a fake device (or a Mac), so the plumbing is exercised
+   without Metal.
+5. Test on a Mac with Metal and a small MoE model (`--moe-cache-mib` plus the expert CPU override), then on
+   the iPhone. The LlamaServer side is already wired (opt-in *Device expert cache* toggle, which sizes
+   `moe_cache_size` from the KV plan); it does not set `moe_cache_prefetch` yet.
+6. Replace the fixed cache size in LlamaServer with the `os_proc_available_memory()` budget (P3).

@@ -2596,9 +2596,21 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
     ggml_build_forward_expand(gf, cur);
 
+    // prefetch: read the experts predicted for the next cached MoE layer ahead of its demand.
+    // The next layer's router applied to this layer's expert input is a normal GPU matmul; only its
+    // logits are copied to the host, by the MoE cache copy callback of this layer (one sync, no custom op).
+    ggml_tensor * predict = nullptr;
+    if (moe_cache != nullptr && moe_cache->prefetch_enabled() && moe_cache->caches(il) && moe_cache->caches(il + 1) &&
+            (size_t) (il + 1) < model.layers.size() && model.layers[il + 1].ffn_gate_inp != nullptr &&
+            n_tokens*n_expert_used <= moe_cache->slots(il + 1)) {
+        predict = build_lora_mm(model.layers[il + 1].ffn_gate_inp, cur); // [n_expert, n_tokens]
+        cb(predict, "ffn_moe_logits_next", il);
+        ggml_build_forward_expand(gf, predict);
+    }
+
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
-        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts);
+        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts, predict);
 
     // fork: CPU expert slot cache. The experts come from the cache tensors, and the slot of each selected expert is the mm_ids
     ggml_tensor * stream_slots = nullptr;

@@ -220,6 +220,35 @@ static bool test_one_prediction_per_layer() {
     return true;
 }
 
+static bool test_predict_topk() {
+    // 2 tokens x 4 experts: token 0 predicts {0, 2}, token 1 predicts {1, 3}
+    const float logits[8] = { 0.9f, 0.1f, 0.8f, 0.2f,  0.1f, 0.9f, 0.2f, 0.8f };
+    std::vector<int32_t> out;
+    moe_cache_predict_topk(logits, 4, 2, 2, 4, out);
+    REQUIRE((out == std::vector<int32_t>{ 0, 2, 1, 3 }));
+
+    // the cap is a hard limit, in token order
+    moe_cache_predict_topk(logits, 4, 2, 2, 3, out);
+    REQUIRE((out == std::vector<int32_t>{ 0, 2, 1 }));
+
+    // one read-ahead per expert, even when both tokens predict it
+    const float same[8] = { 0.9f, 0.1f, 0.2f, 0.3f,  0.9f, 0.1f, 0.2f, 0.3f };
+    moe_cache_predict_topk(same, 4, 2, 2, 4, out);
+    REQUIRE((out == std::vector<int32_t>{ 0, 3 }));
+
+    // ties go to the lower expert id, so the plan is deterministic
+    const float ties[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    moe_cache_predict_topk(ties, 4, 1, 2, 2, out);
+    REQUIRE((out == std::vector<int32_t>{ 0, 1 }));
+
+    // n_used above n_expert clamps, and bad input is empty rather than a crash
+    moe_cache_predict_topk(ties, 4, 1, 8, 8, out);
+    REQUIRE(out.size() == 4);
+    moe_cache_predict_topk(nullptr, 4, 1, 2, 2, out);
+    REQUIRE(out.empty());
+    return true;
+}
+
 static bool test_random() {
     harness h(4, 16, 8);
     uint32_t seed = 12345;
@@ -268,6 +297,7 @@ int main() {
         test_active_layer() &&
         test_pins_across_layers() &&
         test_one_prediction_per_layer() &&
+        test_predict_topk() &&
         test_random();
 
     if (!ok) {

@@ -8,7 +8,32 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <numeric>
 #include <vector>
+
+// The experts a token is predicted to use: the n_used highest router logits of each token, merged over the
+// tokens of the ubatch (one read-ahead per expert), capped at cap. Ties go to the lower expert id.
+inline void moe_cache_predict_topk(const float * logits, int64_t n_expert, int64_t n_tokens, int32_t n_used, int32_t cap,
+        std::vector<int32_t> & out) {
+    out.clear();
+    if (logits == nullptr || n_expert <= 0 || n_tokens <= 0 || n_used <= 0 || cap <= 0) {
+        return;
+    }
+    std::vector<int32_t> idx((size_t) n_expert);
+    const int32_t k = std::min<int32_t>(n_used, (int32_t) n_expert);
+    for (int64_t t = 0; t < n_tokens && (int32_t) out.size() < cap; ++t) {
+        const float * row = logits + t*n_expert;
+        std::iota(idx.begin(), idx.end(), 0);
+        std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), [row](int32_t a, int32_t b) {
+            return row[a] != row[b] ? row[a] > row[b] : a < b;
+        });
+        for (int32_t i = 0; i < k && (int32_t) out.size() < cap; ++i) {
+            if (std::find(out.begin(), out.end(), idx[i]) == out.end()) {
+                out.push_back(idx[i]);
+            }
+        }
+    }
+}
 
 // ClassLRU: one LRU list per frequency class, over the experts of a group of layers
 // slot_map[il][e] is the slot of expert e of layer il, n_slots or later if not cached, the host slot map tensor
