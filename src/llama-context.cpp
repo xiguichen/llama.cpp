@@ -631,6 +631,12 @@ llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
+    // release the MoE cache while this context's backends and scheduler are still
+    // alive: its reader waits out the uploads from its staging ring on those
+    // backends. Member destruction would free `sched` and `backends` first,
+    // because `moe_cache` is declared before them in llama-context.h.
+    moe_cache.reset();
+
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {

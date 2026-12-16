@@ -328,13 +328,26 @@ struct moe_cache_reader {
         for (auto & t : workers) {
             t.join();
         }
-        // the backends may already be freed, the events belong to the devices
+        // the backends are still alive here: llama_context drops the cache before
+        // its own members are destroyed (see ~llama_context)
         for (auto & [backend, st] : stages) {
+            // a slot whose upload is in flight is still read by the device, so the
+            // uploads have to be waited out before the staging buffer is freed.
+            // Wait on the backend, not on each slot's event: after a GPU reset the
+            // command buffers that would signal those events were discarded, and
+            // the event wait aborts (ggml_metal_device_event_synchronize: 60 s
+            // timeout -> GGML_ABORT) instead of returning. The backend wait
+            // returns early in the error state and still guarantees that the
+            // queued copies are done.
+            bool busy = false;
+            for (const slot & s : st.slots) {
+                busy = busy || s.busy;
+            }
+            if (busy) {
+                ggml_backend_synchronize(backend);
+            }
             for (slot & s : st.slots) {
                 if (s.event) {
-                    if (s.busy) {
-                        ggml_backend_event_synchronize(s.event);
-                    }
                     ggml_backend_event_free(s.event);
                 }
             }
