@@ -445,11 +445,14 @@ struct moe_cache_reader {
             const int32_t i = st.inflight.front();
             st.inflight.pop_front();
             slot & s = st.slots[i];
-            if (s.event) {
-                ggml_backend_event_synchronize(s.event);
-            } else {
-                ggml_backend_synchronize(backend);
-            }
+            // Wait on the backend, not on the slot's event: after a GPU reset
+            // the command buffer that would signal the event was discarded and
+            // the event wait aborts (ggml_metal_device_event_synchronize: 60 s
+            // timeout -> GGML_ABORT) instead of returning. The backend wait
+            // returns early in the error state and still guarantees that the
+            // queued upload from the slot is done before it is reused. Same as
+            // the teardown path in ~moe_cache_reader.
+            ggml_backend_synchronize(backend);
             s.busy = false;
             return i;
         }
