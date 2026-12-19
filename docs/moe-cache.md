@@ -21,7 +21,9 @@ So when the unpinned mmap'd host experts are more than 1.2 times the available m
 | Windows | unbuffered overlapped reads | pinned, 64 MiB per GPU |
 | iOS | `F_NOCACHE` | CPU buffer (unified memory), 64 MiB per GPU |
 
-8 threads read the experts into a ring of slots, and each slot is uploaded as soon as its read is done, so the reads overlap the uploads. This applies to the cache misses and to the experts uploaded for large batches (prompt processing), and only to unpinned experts that are mmap'd (experts pinned in place upload directly from RAM).
+8 threads read the experts into a ring of slots, and each slot is uploaded as soon as its read is done, so the reads overlap the uploads. The ring is reused in waves: the reader fills it with free slots, waits for their reads and uploads, then synchronizes the backend once before the next wave. This applies to the cache misses and to the experts uploaded for large batches (prompt processing), and only to unpinned experts that are mmap'd (experts pinned in place upload directly from RAM).
+
+Batches wider than 32 tokens bypass the slot maps and leave the cached experts for decode. They upload each contiguous run of used experts directly in one read range instead of copying the experts that happen to be in the cache: that would split the run into scattered single-expert direct reads and reuse the staging ring for every piece.
 
 Closer to the limit, the page cache still holds most of the experts used in decode, so mmap stays faster there. To override the choice:
 

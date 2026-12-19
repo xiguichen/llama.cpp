@@ -50,6 +50,10 @@ public:
     // the experts of w in the cache, nullptr if w is not cached
     ggml_tensor * get_experts(const ggml_tensor * w) const;
 
+    // a ubatch with more tokens than this does not use the slot maps: the graph reads its experts
+    // from the host tensors, which are then streamed in contiguous runs from the model files
+    static constexpr int64_t max_batch = 32;
+
     // the layer reads its experts from the cache, and whether the next layer's experts are read ahead
     bool caches(int32_t il) const;
     bool prefetch_enabled() const;
@@ -76,12 +80,13 @@ public:
     // ggml_backend_sched copy callback, returns false if src is not a slot map
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph);
 
-    // for large batches: copy the experts of w that are in the cache, starting at expert e and up to expert last, to the copy dst of w
-    // returns the number of experts copied, 0 if expert e is not in the cache
+    // for the batches that bypass the slot maps: copy the experts of w that are in the cache, starting
+    // at expert e and up to expert last, to the copy dst of w; returns the number of experts copied,
+    // 0 if expert e is not in the cache (large batches skip this and stream the whole run instead)
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
 
-    // for large batches: queue an upload of size bytes at offset of the host experts w to the copy dst of w with direct I/O
-    // returns false if direct I/O is not used for w
+    // for the batches that bypass the slot maps: queue an upload of size bytes at offset of the host
+    // experts w to the copy dst of w with direct I/O; returns false if direct I/O is not used for w
     bool upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size);
 
     // issue the queued uploads, so that the reads of all of them are pipelined with their uploads

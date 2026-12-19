@@ -204,9 +204,8 @@ struct moe_cache_reader {
     };
 
     struct slot {
-        uint8_t            * data;
-        ggml_backend_event_t event; // recorded after the upload from the slot, nullptr if the device has no events
-        bool                 busy;
+        uint8_t * data;
+        bool      busy;
     };
 
     // a read that runs ahead of the demand of its layer
@@ -303,7 +302,7 @@ struct moe_cache_reader {
             stage & st = stages[backend];
             st.buf = std::move(buf);
             for (int32_t i = 0; i < n_slots; ++i) {
-                st.slots.push_back({ base + i*slot_size, ggml_backend_event_new(dev), false });
+                st.slots.push_back({ base + i*slot_size, false });
                 st.free_slots.push_back(i);
             }
         }
@@ -345,11 +344,6 @@ struct moe_cache_reader {
             }
             if (busy) {
                 ggml_backend_synchronize(backend);
-            }
-            for (slot & s : st.slots) {
-                if (s.event) {
-                    ggml_backend_event_free(s.event);
-                }
             }
         }
 #ifdef _WIN32
@@ -436,36 +430,33 @@ struct moe_cache_reader {
     // a slot for a read, or -1 when every slot is held by a read-ahead
     // a slot whose upload is still in flight is synchronized before reuse
     int32_t take_slot(stage & st, ggml_backend_t backend) {
-        if (!st.free_slots.empty()) {
-            const int32_t i = st.free_slots.back();
-            st.free_slots.pop_back();
-            return i;
-        }
-        if (!st.inflight.empty()) {
-            const int32_t i = st.inflight.front();
-            st.inflight.pop_front();
-            slot & s = st.slots[i];
+        if (st.free_slots.empty() && !st.inflight.empty()) {
             // Wait on the backend, not on the slot's event: after a GPU reset
             // the command buffer that would signal the event was discarded and
             // the event wait aborts (ggml_metal_device_event_synchronize: 60 s
             // timeout -> GGML_ABORT) instead of returning. The backend wait
             // returns early in the error state and still guarantees that the
-            // queued upload from the slot is done before it is reused. Same as
-            // the teardown path in ~moe_cache_reader.
+            // queued uploads from the slots are done before they are reused.
+            // It releases every upload queued before it, so the ring refills in
+            // one wave instead of synchronizing once per reused slot.
             ggml_backend_synchronize(backend);
-            s.busy = false;
-            return i;
+            for (const int32_t i : st.inflight) {
+                st.slots[i].busy = false;
+                st.free_slots.push_back(i);
+            }
+            st.inflight.clear();
         }
-        return -1;
+        if (st.free_slots.empty()) {
+            return -1;
+        }
+        const int32_t i = st.free_slots.back();
+        st.free_slots.pop_back();
+        return i;
     }
 
     // the upload from the slot is queued, the slot is reused once it completes
-    void use_slot(stage & st, ggml_backend_t backend, int32_t i) {
-        slot & s = st.slots[i];
-        if (s.event) {
-            ggml_backend_event_record(s.event, backend);
-        }
-        s.busy = true;
+    void use_slot(stage & st, int32_t i) {
+        st.slots[i].busy = true;
         st.inflight.push_back(i);
     }
 
@@ -597,7 +588,7 @@ struct moe_cache_reader {
         for (const queued_piece & qp : q) {
             if (wait_read(qp.piece)) {
                 ggml_backend_tensor_set_async(backend, qp.dst, st.slots[qp.slot].data + qp.skew, qp.dst_offs, qp.n);
-                use_slot(st, backend, qp.slot);
+                use_slot(st, qp.slot);
                 bytes += qp.n;
             } else {
                 read_failed();
@@ -645,38 +636,55 @@ struct moe_cache_reader {
         // the pieces are in the list before their slot, the workers read [n_taken, n_ready) only
         const size_t base = append(batch);
 
-        // keep up to n_slots reads in flight, a slot is reused once the upload from it is done
-        size_t n_disp = 0;
-        for (size_t i = 0; i < batch.size(); ++i) {
-            while (ok && n_disp < batch.size() && n_disp < i + st.slots.size()) {
+        // fill the staging ring in waves: take every free slot for a wave, wait for its reads and
+        // issue its uploads, then reuse the ring with one synchronize per wave
+        for (size_t i = 0; i < batch.size(); ) {
+            if (!ok) {
+                // a read failed, the rest goes through mmap
+                for (size_t k = i; k < batch.size(); ++k) {
+                    const piece & p = pieces[base + k];
+                    ggml_backend_tensor_set_async(backend, p.dst, p.src, p.dst_offs, p.n);
+                }
+                break;
+            }
+            size_t n_wave = 0;
+            while (i + n_wave < batch.size()) {
                 const int32_t slot = take_slot(st, backend);
                 if (slot < 0) {
                     break;
                 }
-                pieces[base + n_disp].buf  = st.slots[slot].data;
-                pieces[base + n_disp].slot = slot;
-                {
-                    std::lock_guard<std::mutex> lock(mutex);
-                    n_ready = base + ++n_disp;
+                piece & p = pieces[base + i + n_wave];
+                p.buf  = st.slots[slot].data;
+                p.slot = slot;
+                n_wave++;
+            }
+            if (n_wave == 0) {
+                // the ring is held by a read-ahead, the rest goes through mmap
+                for (size_t k = i; k < batch.size(); ++k) {
+                    const piece & p = pieces[base + k];
+                    ggml_backend_tensor_set_async(backend, p.dst, p.src, p.dst_offs, p.n);
                 }
-                cv_work.notify_one();
+                break;
             }
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                n_ready = base + i + n_wave;
+            }
+            cv_work.notify_all();
 
-            const piece & p = pieces[base + i];
-            if (p.buf == nullptr) {
-                // no slot for this read, it goes through mmap
-                ggml_backend_tensor_set_async(backend, p.dst, p.src, p.dst_offs, p.n);
-                continue;
+            for (size_t k = i; k < i + n_wave; ++k) {
+                const piece & p = pieces[base + k];
+                if (wait_read(base + k)) {
+                    ggml_backend_tensor_set_async(backend, p.dst, p.buf + p.skew, p.dst_offs, p.n);
+                    use_slot(st, p.slot);
+                    bytes += p.n;
+                } else {
+                    read_failed();
+                    ggml_backend_tensor_set_async(backend, p.dst, p.src, p.dst_offs, p.n);
+                    st.free_slots.push_back(p.slot);
+                }
             }
-            if (wait_read(base + i)) {
-                ggml_backend_tensor_set_async(backend, p.dst, p.buf + p.skew, p.dst_offs, p.n);
-                use_slot(st, backend, p.slot);
-                bytes += p.n;
-            } else {
-                read_failed();
-                ggml_backend_tensor_set_async(backend, p.dst, p.src, p.dst_offs, p.n);
-                st.free_slots.push_back(p.slot);
-            }
+            i += n_wave;
         }
         compact();
     }
@@ -892,8 +900,6 @@ struct llama_moe_cache::impl {
         size_t bytes  = 0;
         size_t read_ahead = 0; // experts read ahead of their demand plan
     };
-
-    static constexpr int64_t max_batch = 32;
 
     int32_t n_expert_used;
 
@@ -1383,7 +1389,7 @@ struct llama_moe_cache::impl {
         const layer & l = layers[il];
 
         // large batches use most experts of a layer, so they gain little from the cache and would evict the experts used in generation
-        if (n_tokens == 0 || n_tokens > max_batch || std::min(n_tokens*n_expert_used, l.slot_map->ne[1]) > groups[l.ig].n_slots) {
+        if (n_tokens == 0 || n_tokens > llama_moe_cache::max_batch || std::min(n_tokens*n_expert_used, l.slot_map->ne[1]) > groups[l.ig].n_slots) {
             return nullptr;
         }
         GGML_ASSERT(!cpu_part || l.slot_map_cpu != nullptr);

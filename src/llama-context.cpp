@@ -3236,6 +3236,13 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         return true;
     }
 
+    // ubatches wider than max_batch do not use the slot maps and stream the host experts in
+    // contiguous runs. Copying the experts that happen to be in the cache would split each run
+    // into scattered single-expert reads and synchronize the backend per reused staging slot, so
+    // leave the cached slots untouched for the small batches instead.
+    const int64_t n_tokens  = ggml_nelements(ids)/ids->ne[0];
+    const bool copy_cached  = lctx->moe_cache && n_tokens <= llama_moe_cache::max_batch;
+
     const int64_t n_expert    = src->ne[2];
     const size_t  expert_size = src->nb[2];
 
@@ -3268,8 +3275,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         }
 
         // the experts in the MoE cache are copied from device memory, the others are uploaded
+        // (large ubatches skip the cache and upload the whole run in one contiguous read)
         int64_t next = first;
-        for (int64_t e = first; e <= last && lctx->moe_cache; ) {
+        for (int64_t e = first; e <= last && copy_cached; ) {
             const int64_t n = lctx->moe_cache->copy_experts(backend, src, dst, e, last);
             if (n == 0) {
                 e++;
