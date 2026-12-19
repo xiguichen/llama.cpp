@@ -636,8 +636,11 @@ struct moe_cache_reader {
         // the pieces are in the list before their slot, the workers read [n_taken, n_ready) only
         const size_t base = append(batch);
 
-        // fill the staging ring in waves: take every free slot for a wave, wait for its reads and
-        // issue its uploads, then reuse the ring with one synchronize per wave
+        // fill the staging ring in half-ring waves: take up to half of the slots for a wave,
+        // wait for its reads and issue its uploads. The free half lets the reads of the next
+        // wave run while the previous wave's uploads are still in flight, and the ring is
+        // reused with one synchronize per pair of waves instead of one before every wave.
+        const size_t wave_max = std::max<size_t>(1, st.slots.size()/2);
         for (size_t i = 0; i < batch.size(); ) {
             if (!ok) {
                 // a read failed, the rest goes through mmap
@@ -648,7 +651,7 @@ struct moe_cache_reader {
                 break;
             }
             size_t n_wave = 0;
-            while (i + n_wave < batch.size()) {
+            while (i + n_wave < batch.size() && n_wave < wave_max) {
                 const int32_t slot = take_slot(st, backend);
                 if (slot < 0) {
                     break;
