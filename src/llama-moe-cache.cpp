@@ -943,7 +943,7 @@ struct llama_moe_cache::impl {
     ggml_context_ptr ctx_views;
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share,
-            bool prefetch, int32_t prefetch_cap) :
+            bool prefetch, int32_t prefetch_cap, llama_context_type ctx_type) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
             prefetch(prefetch), prefetch_cap(std::max(prefetch_cap, 0)) {
         for (size_t i = 0; i < backends.size(); ++i) {
@@ -964,8 +964,18 @@ struct llama_moe_cache::impl {
             throw std::runtime_error("MoE cache requires a MoE model");
         }
 
+        // an MTP model has trunk layers and nextn layers, and a context only runs one of them:
+        // the default context runs the trunk and extracts the nextn input hidden state, the MTP
+        // context runs the nextn layers (same split as the KV cache filters in llama_model).
+        // Don't filter when nextn is repurposed for a router layer or when there is no trunk.
+        const bool split_nextn = model.hparams.n_layer_nextn > 0 && model.hparams.n_layer() > 0 && model.hparams.router_layer < 0;
+        const bool cache_nextn = ctx_type == LLAMA_CONTEXT_TYPE_MTP;
+
         // only cache layers that keep all of their experts in host memory, on the device the layer is assigned to
         for (size_t il = 0; il < model.layers.size(); ++il) {
+            if (split_nextn && (il >= model.hparams.n_layer()) != cache_nextn) {
+                continue;
+            }
             std::vector<llama_moe_cache_scales> scales;
             auto experts = llama_moe_cache_layer_experts(model.layers[il], &model.w_scales, &scales);
             if (experts.empty() || !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight)) {
@@ -1655,8 +1665,8 @@ struct llama_moe_cache::impl {
 };
 
 llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share,
-        bool prefetch, int32_t prefetch_cap) :
-    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, prefetch, prefetch_cap)) {
+        bool prefetch, int32_t prefetch_cap, llama_context_type ctx_type) :
+    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, prefetch, prefetch_cap, ctx_type)) {
 }
 
 llama_moe_cache::~llama_moe_cache() = default;

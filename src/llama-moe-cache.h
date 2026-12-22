@@ -1,5 +1,6 @@
 #pragma once
 
+#include "llama.h"
 #include "ggml-backend.h"
 
 #include <map>
@@ -43,8 +44,9 @@ public:
     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
     // cpu_share is the share of the misses computed on the CPU instead of uploaded
     // when the mmap'd experts do not fit in the RAM, the uploaded experts are read from the model files with direct I/O instead of through mmap
+    // ctx_type selects the layers of an MTP model: default contexts cache the trunk layers, MTP contexts the nextn layers
     llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share,
-            bool prefetch = false, int32_t prefetch_cap = 0);
+            bool prefetch = false, int32_t prefetch_cap = 0, llama_context_type ctx_type = LLAMA_CONTEXT_TYPE_DEFAULT);
     ~llama_moe_cache();
 
     // the experts of w in the cache, nullptr if w is not cached

@@ -30,6 +30,10 @@ Closer to the limit, the page cache still holds most of the experts used in deco
 - `LLAMA_MOE_CACHE_DIRECT_IO=0` keeps the reads through mmap
 - `LLAMA_MOE_CACHE_DIRECT_IO=1` uses direct I/O for the unpinned experts whatever the model size
 
+## MTP contexts
+
+An MTP model splits its layers into trunk layers (`il < n_layer()`) and nextn layers. A default context only runs the trunk layers and an `LLAMA_CONTEXT_TYPE_MTP` context only runs the nextn layers. The cache follows the same split as the KV cache: a default context caches only the trunk layers, and an MTP context caches only the nextn layers. The given cache size is divided among the layers the context runs, and prefetch does not read ahead into a layer that context never executes. No split is applied when the model has no trunk, or when the nextn layer is repurposed as a router layer.
+
 ## Picking the arguments
 
 Put the script in front of your server command:
