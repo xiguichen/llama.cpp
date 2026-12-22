@@ -347,12 +347,18 @@ CPU cache device-aware.
   Before this an MTP draft context with `expert_cache_slots > 0` would have allocated CPU slots for all 41
   layers (580 MB for 8 slots) while only running the nextn FFN.
 
-### 12.2 Next
-- LlamaServer must size and pass a separate MoE cache for the MTP draft context: its single nextn layer needs
-  roughly 1.77 MB per slot (not the 40-layer `qwen4BytesPerSlot`), at least `n_expert_used` = 8 slots
-  (~14.2 MB) or `llama_moe_cache` rejects the cache as too small for one token. The target MTP verify batch
-  needs at least `(mtpMaxDraft + 1) * n_expert_used` = 24 target slots (3 rows x 8 experts) when MTP is on.
-  Both cache paths follow the context type now, so the draft gets either a device bank or CPU slots for its
-  one nextn layer.
+### 12.2 LlamaServer wiring (app commits, no device run yet)
+- LlamaServer plans both caches in `ExpertStreamSpec.planMTP` and passes them in `LlamaInference` init,
+  `setupDraftContext`, and `recreateContext` (app commits `5d5e890`, `950fdee`, `9f924b6`, `54d14d4`;
+  app pin `21ee0de` pins fork `b13146`). The target verify floor is 24 fork group slices: one planned slot
+  on the shared device bank (39 usable slices after the extra bank slice), or 8 per-layer slots on the
+  CPU path at `n_ubatch = 1`. The draft cache is a separate nextn-layer group, at least 8 slots at
+  ~1.77 MB/slot plus the extra-slice overhead (~16 MB), capped at 32 slots, same transport as the target,
+  prefetch off. MTP off keeps the original single-cache plan unchanged.
+- The app's logic tests (`ExpertStreamSpecTests`) passed in CI run #283; the wiring/floor/pin commits were
+  still queued for CI when this note was written.
+
+### 12.3 Next
 - Verify on a Mac/device: MTP-off output and speed unchanged, draft prompt mirror and seed-row crop produce
-  the same draft logits, and MTP decode speed improves with the draft cache.
+  the same draft logits, and MTP decode speed improves with the draft cache. Fork release `b13146` was
+  published with `llama-b13146-xcframework.zip`.
