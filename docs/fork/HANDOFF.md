@@ -328,3 +328,25 @@ The CPU path (`llama_expert_stream`) is the wrong transport for `n_gpu_layers=99
 the expert matmuls are CPU matmuls. The upstream `llama_moe_cache` already puts the banks on the device and
 uploads through a copy callback. The Metal work is to add prediction/read-ahead to that cache, not to make the
 CPU cache device-aware.
+
+## 12. Session 2026-12-22 (Linux VM): MTP MoE cache and draft graph
+
+### 12.1 Done (CPU compile only, no device run)
+- `llama_moe_cache` now takes the context type (`LLAMA_CONTEXT_TYPE_DEFAULT` / `MTP`) and filters the layers
+  the same way the KV cache does: a default context caches the trunk layers (`il < n_layer()`), an MTP context
+  caches the nextn layers. No filter when the model has no trunk or when `router_layer >= 0`. The cache size
+  is now divided only among the layers the context actually runs, and the target no longer prefetches the
+  MTP layer from the last trunk layer.
+- `llama_model_qwen4exp::graph_mtp` now skips the FFN and output head when a ubatch has no output rows and
+  does not need unmasked nextn hidden states (the LlamaServer draft prompt mirror). When nextn hidden states
+  are masked, it crops the residual to `inp_out_ids` before the FFN, so the seed rows of a draft decode no
+  longer run the FFN. `build_inp_out_ids()` is only added when a node reads it. The MTP-off graph is
+  unchanged.
+
+### 12.2 Next
+- LlamaServer must size and pass a separate MoE cache for the MTP draft context: its single nextn layer needs
+  roughly 1.77 MB per slot (not the 40-layer `qwen4BytesPerSlot`), at least `n_expert_used` = 8 slots
+  (~14.2 MB) or `llama_moe_cache` rejects the cache as too small for one token. The target MTP verify batch
+  needs at least `(mtpMaxDraft + 1) * n_expert_used` = 24 target slots (3 rows x 8 experts) when MTP is on.
+- Verify on a Mac/device: MTP-off output and speed unchanged, draft prompt mirror and seed-row crop produce
+  the same draft logits, and MTP decode speed improves with the draft cache.
