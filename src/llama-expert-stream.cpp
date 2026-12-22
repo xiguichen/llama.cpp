@@ -10,14 +10,28 @@
 #include <stdexcept>
 #include <string>
 
-llama_expert_stream::llama_expert_stream(const llama_model & model, int n_slots, bool prefetch, int prefetch_cap) : n_slots_(n_slots) {
+llama_expert_stream::llama_expert_stream(const llama_model & model, int n_slots, bool prefetch, int prefetch_cap,
+        llama_context_type ctx_type) : n_slots_(n_slots) {
     GGML_ASSERT(n_slots > 0);
 
     layers_.resize(model.layers.size());
     pending_dep_.assign(model.layers.size(), nullptr);
 
+    // an MTP model has trunk layers and nextn layers, and a context only runs one of them:
+    // the default context runs the trunk and extracts the nextn input hidden state, the MTP
+    // context runs the nextn layers (same split as llama_moe_cache and the KV cache filters)
+    const bool split_nextn = model.hparams.n_layer_nextn > 0 && model.hparams.n_layer() > 0 && model.hparams.router_layer < 0;
+    const bool cache_nextn = ctx_type == LLAMA_CONTEXT_TYPE_MTP;
+    auto is_cached_layer = [&](size_t il) {
+        return !split_nextn || ((il >= model.hparams.n_layer()) == cache_nextn);
+    };
+
     size_t n_active = 0;
-    for (const auto & L : model.layers) {
+    for (size_t il = 0; il < model.layers.size(); ++il) {
+        const auto & L = model.layers[il];
+        if (!is_cached_layer(il)) {
+            continue;
+        }
         if (L.ffn_gate_exps && L.ffn_up_exps && L.ffn_down_exps) {
             GGML_ASSERT(L.ffn_gate_up_exps == nullptr && "merged gate_up experts are not supported by the expert stream");
             n_active++;
@@ -34,7 +48,7 @@ llama_expert_stream::llama_expert_stream(const llama_model & model, int n_slots,
 
     for (size_t il = 0; il < model.layers.size(); ++il) {
         const auto & L = model.layers[il];
-        if (!L.ffn_gate_exps || !L.ffn_up_exps || !L.ffn_down_exps) {
+        if (!is_cached_layer(il) || !L.ffn_gate_exps || !L.ffn_up_exps || !L.ffn_down_exps) {
             continue;
         }
 

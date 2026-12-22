@@ -604,7 +604,7 @@ llama_context::llama_context(
         // fork: CPU expert slot cache (experimental)
         if (params.expert_cache_slots > 0 && moe_cache == nullptr) {
             expert_stream = std::make_unique<llama_expert_stream>(model, params.expert_cache_slots,
-                    params.expert_prefetch, params.expert_prefetch_cap);
+                    params.expert_prefetch, params.expert_prefetch_cap, params.ctx_type);
         }
 
         sched_reserve();

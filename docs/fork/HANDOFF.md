@@ -342,11 +342,17 @@ CPU cache device-aware.
   are masked, it crops the residual to `inp_out_ids` before the FFN, so the seed rows of a draft decode no
   longer run the FFN. `build_inp_out_ids()` is only added when a node reads it. The MTP-off graph is
   unchanged.
+- The CPU expert slot cache (`llama_expert_stream`) also takes the context type and filters the same way:
+  a default context caches the trunk layers, an `LLAMA_CONTEXT_TYPE_MTP` context caches the nextn layer.
+  Before this an MTP draft context with `expert_cache_slots > 0` would have allocated CPU slots for all 41
+  layers (580 MB for 8 slots) while only running the nextn FFN.
 
 ### 12.2 Next
 - LlamaServer must size and pass a separate MoE cache for the MTP draft context: its single nextn layer needs
   roughly 1.77 MB per slot (not the 40-layer `qwen4BytesPerSlot`), at least `n_expert_used` = 8 slots
   (~14.2 MB) or `llama_moe_cache` rejects the cache as too small for one token. The target MTP verify batch
   needs at least `(mtpMaxDraft + 1) * n_expert_used` = 24 target slots (3 rows x 8 experts) when MTP is on.
+  Both cache paths follow the context type now, so the draft gets either a device bank or CPU slots for its
+  one nextn layer.
 - Verify on a Mac/device: MTP-off output and speed unchanged, draft prompt mirror and seed-row crop produce
   the same draft logits, and MTP decode speed improves with the draft cache.

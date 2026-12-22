@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include "llama.h"
 #include "ggml.h"
 #include "ggml-backend.h"
 
@@ -29,7 +30,8 @@ struct llama_model;
 
 class llama_expert_stream {
 public:
-    llama_expert_stream(const llama_model & model, int n_slots, bool prefetch, int prefetch_cap);
+    llama_expert_stream(const llama_model & model, int n_slots, bool prefetch, int prefetch_cap,
+            llama_context_type ctx_type = LLAMA_CONTEXT_TYPE_DEFAULT);
     ~llama_expert_stream();
 
     llama_expert_stream(const llama_expert_stream &) = delete;
