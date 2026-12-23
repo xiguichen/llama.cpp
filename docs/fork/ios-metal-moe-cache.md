@@ -216,3 +216,13 @@ Do not switch LlamaServer to the fork until the iOS path is built and measured.
    layers read further ahead. The periodic log also prints `adaptive read-ahead cap: min, mean, max over N
    layers`. `LLAMA_MOE_CACHE_PREFETCH_ADAPT=0` (read when the cache is created) restores the fixed cap, for
    an A/B. Pure parts tested in `tests/test-moe-cache-lru.cpp` (`test_count_used`, `test_prefetch_ctl`).
+8. **Contiguous per-expert layout: assessed, not built.** Today a miss reads each expert tensor separately: 3
+   ranges of ~0.32 MiB for Qwen4-35B-A3B. A file with the gate/up/down slices of each expert next to each
+   other would read one ~1 MiB range instead. `scripts/moe-cache-layout.py --cache-mib N trace...` replays a
+   `LLAMA_MOE_CACHE_TRACE` routing trace through the demand path of `scripts/moe-cache-tune.py`. It counts reads
+   as `stage_fills` and the reader split them, now and fused. On a synthetic Qwen-shaped trace (2,160 MiB cache)
+   merged runs average 1.00 experts, because victim slots are scattered. So fused saves 2/3 of the reads for
+   the same bytes. That only pays if the device's flash is IOPS-bound at ~340 KiB reads with 8 threads. Next:
+   capture a device trace (LlamaServer's *Record MoE routing trace* toggle writes `Documents/moe-traces/`), run
+   the replay, and measure read throughput at 340 KiB vs 1 MiB on the device before writing a repack tool and
+   the loader change (the banks stay per tensor, so a fused read still needs three uploads).
