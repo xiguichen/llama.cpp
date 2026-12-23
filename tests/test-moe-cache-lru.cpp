@@ -249,6 +249,50 @@ static bool test_predict_topk() {
     return true;
 }
 
+static bool test_count_used() {
+    const int32_t ids[6] = { 3, 5, 7,  5, 9, -1 };
+    REQUIRE(moe_cache_count_used({ 5, 9, 11 }, ids, 6) == 2);
+    REQUIRE(moe_cache_count_used({}, ids, 6) == 0);
+    REQUIRE(moe_cache_count_used({ -1 }, ids, 6) == 0);
+    REQUIRE(moe_cache_count_used({ 5 }, nullptr, 0) == 0);
+    return true;
+}
+
+static bool test_prefetch_ctl() {
+    // starts at the start value, bounded by the ceiling
+    moe_cache_prefetch_ctl c;
+    REQUIRE(c.current(4, 16) == 4);
+    moe_cache_prefetch_ctl small;
+    REQUIRE(small.current(4, 2) == 2);
+
+    // read-aheads that are all used grow the cap up to the ceiling, never beyond
+    for (int i = 0; i < 40; ++i) {
+        c.observe(4, 4, 16);
+    }
+    REQUIRE(c.current(4, 16) == 16);
+
+    // read-aheads that are never used shrink it to 1, never below
+    for (int i = 0; i < 80; ++i) {
+        c.observe(4, 0, 16);
+    }
+    REQUIRE(c.current(4, 16) == 1);
+
+    // a precision between the thresholds holds the cap
+    moe_cache_prefetch_ctl mid;
+    mid.current(4, 16);
+    for (int i = 0; i < 80; ++i) {
+        mid.observe(10, 4, 16);
+    }
+    REQUIRE(mid.current(4, 16) == 4);
+
+    // nothing read is no observation; a lower ceiling clamps the current cap
+    const float before = mid.precision;
+    mid.observe(0, 0, 16);
+    REQUIRE(mid.precision == before);
+    REQUIRE(mid.current(4, 2) == 2);
+    return true;
+}
+
 static bool test_random() {
     harness h(4, 16, 8);
     uint32_t seed = 12345;
@@ -298,6 +342,8 @@ int main() {
         test_pins_across_layers() &&
         test_one_prediction_per_layer() &&
         test_predict_topk() &&
+        test_count_used() &&
+        test_prefetch_ctl() &&
         test_random();
 
     if (!ok) {

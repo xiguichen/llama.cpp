@@ -204,3 +204,15 @@ Do not switch LlamaServer to the fork until the iOS path is built and measured.
    the iPhone. The LlamaServer side is already wired (opt-in *Device expert cache* toggle, which sizes
    `moe_cache_size` from the KV plan); it does not set `moe_cache_prefetch` yet.
 6. Replace the fixed cache size in LlamaServer with the `os_proc_available_memory()` budget (P3).
+7. **DONE (2026-12-23, compile-checked and unit-tested; device-unmeasured).** Read-ahead precision and an
+   adaptive per-layer cap. Each layer remembers the experts read ahead for it
+   (`layer::experts_read_ahead`), and its next `copy()` counts how many its demand plan selected
+   (`moe_cache_count_used`). The stats line adds `used = U of C (P%)` after `read ahead = N`; `C` counts the
+   read-aheads checked so far. For decode and verify ubatches (`<= 8` tokens) each layer's
+   `moe_cache_prefetch_ctl` keeps an EWMA of that precision (alpha 1/8). The cap grows by one at
+   precision >= 0.6 and shrinks by one below 0.3. It starts at 4 and stays within [1, ceiling]; the
+   ceiling is `moe_cache_prefetch_cap`, or the earlier default `min(4, n_slots/2)` when that is 0. So with
+   the default cap of 4 the read-ahead only shrinks where it is wasted, and a higher cap lets accurate
+   layers read further ahead. The periodic log also prints `adaptive read-ahead cap: min, mean, max over N
+   layers`. `LLAMA_MOE_CACHE_PREFETCH_ADAPT=0` (read when the cache is created) restores the fixed cap, for
+   an A/B. Pure parts tested in `tests/test-moe-cache-lru.cpp` (`test_count_used`, `test_prefetch_ctl`).

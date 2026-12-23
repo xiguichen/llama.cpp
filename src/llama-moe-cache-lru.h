@@ -35,6 +35,55 @@ inline void moe_cache_predict_topk(const float * logits, int64_t n_expert, int64
     }
 }
 
+// The distinct experts of read that the demand plan then selected: ids holds the selected experts of the ubatch,
+// negative ids are ignored.
+inline size_t moe_cache_count_used(const std::vector<int32_t> & read, const int32_t * ids, size_t n_ids) {
+    size_t n = 0;
+    for (int32_t e : read) {
+        if (e >= 0 && ids != nullptr && std::find(ids, ids + n_ids, e) != ids + n_ids) {
+            n++;
+        }
+    }
+    return n;
+}
+
+// Read-ahead cap of one layer, adapted to its precision: the share of the experts read ahead for the layer that its
+// demand plan then selected, as an EWMA over the read-aheads that read at least one expert.
+// The cap starts at min(start, ceiling), grows by one while the precision is at least grow_at, shrinks by one while it is
+// below shrink_at, and stays within [1, ceiling]. A read-ahead that finds every predicted expert cached reads nothing and
+// is not an observation.
+struct moe_cache_prefetch_ctl {
+    static constexpr float alpha     = 0.125f;
+    static constexpr float grow_at   = 0.6f;
+    static constexpr float shrink_at = 0.3f;
+
+    float   precision = 0.5f;
+    int32_t cap       = 0; // 0 until the first current()
+
+    int32_t current(int32_t start, int32_t ceiling) {
+        ceiling = std::max<int32_t>(ceiling, 1);
+        if (cap <= 0) {
+            cap = std::clamp<int32_t>(start, 1, ceiling);
+        }
+        cap = std::clamp<int32_t>(cap, 1, ceiling);
+        return cap;
+    }
+
+    void observe(size_t n_read, size_t n_used, int32_t ceiling) {
+        if (n_read == 0 || cap <= 0) {
+            return;
+        }
+        const float p = (float) std::min(n_used, n_read) / (float) n_read;
+        precision += alpha*(p - precision);
+        if (precision >= grow_at) {
+            cap++;
+        } else if (precision < shrink_at) {
+            cap--;
+        }
+        cap = std::clamp<int32_t>(cap, 1, std::max<int32_t>(ceiling, 1));
+    }
+};
+
 // ClassLRU: one LRU list per frequency class, over the experts of a group of layers
 // slot_map[il][e] is the slot of expert e of layer il, n_slots or later if not cached, the host slot map tensor
 // CRF (combined recency and frequency) = uses of an expert, decayed with a half-life of N tokens, retained across evictions

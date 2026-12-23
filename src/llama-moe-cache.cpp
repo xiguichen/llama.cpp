@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <climits>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -883,6 +884,8 @@ struct llama_moe_cache::impl {
         std::vector<int32_t> cpu_experts;   // experts set in cpu_map
         uint32_t cpu_acc = 0;               // fraction of a miss carried over to the next plan, in 1/65536
         int32_t n_used = 0;                 // experts selected per token by the graph, set by build_lookup
+        std::vector<int32_t> experts_read_ahead; // experts read ahead for this layer, checked against its next demand plan
+        moe_cache_prefetch_ctl prefetch_ctl;     // read-ahead cap for this layer
         std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
         std::vector<std::array<std::vector<float>, LLAMA_MOE_CACHE_SCALE_COUNT>> scales;
     };
@@ -902,6 +905,8 @@ struct llama_moe_cache::impl {
         size_t cpu    = 0; // misses computed on the CPU
         size_t bytes  = 0;
         size_t read_ahead = 0; // experts read ahead of their demand plan
+        size_t read_ahead_checked = 0; // of those, the ones whose layer has planned its demand since
+        size_t read_ahead_used    = 0; // of those, the ones the demand plan selected
     };
 
     int32_t n_expert_used;
@@ -926,6 +931,13 @@ struct llama_moe_cache::impl {
 
     bool    prefetch     = false; // read the predicted experts of the next layer ahead of their demand plan
     int32_t prefetch_cap = 0;     // max experts read ahead per layer and window, 0 = default
+    bool    prefetch_adapt = true; // adapt the cap of each layer to its read-ahead precision, LLAMA_MOE_CACHE_PREFETCH_ADAPT=0 to fix it
+    static constexpr int32_t prefetch_start = 4; // adaptive cap of a layer before its first observation
+
+    // the most experts read ahead per layer: prefetch_cap if set, else the earlier fixed default
+    int32_t prefetch_ceiling(const group & g) const {
+        return prefetch_cap > 0 ? prefetch_cap : std::min<int32_t>(4, std::max<int32_t>(1, g.lru.n_slots/2));
+    }
 
     std::unique_ptr<moe_cache_reader> reader;
     std::vector<moe_cache_reader::range> uploads;
@@ -962,6 +974,9 @@ struct llama_moe_cache::impl {
         }
         if (model.hparams.n_expert == 0 || n_expert_used == 0) {
             throw std::runtime_error("MoE cache requires a MoE model");
+        }
+        if (const char * adapt = getenv("LLAMA_MOE_CACHE_PREFETCH_ADAPT")) {
+            prefetch_adapt = atoi(adapt) != 0;
         }
 
         // an MTP model has trunk layers and nextn layers, and a context only runs one of them:
@@ -1555,6 +1570,21 @@ struct llama_moe_cache::impl {
         if (!g.lru.plan(il, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
+
+        // how many of the experts read ahead for this layer its demand selected
+        const bool small_ubatch = ids.size() <= (size_t) 8*n_expert_used;
+        stats & st = small_ubatch ? stats_small : stats_large;
+        if (!l.experts_read_ahead.empty()) {
+            const size_t n_read = l.experts_read_ahead.size();
+            const size_t n_used_ahead = moe_cache_count_used(l.experts_read_ahead, ids.data(), ids.size());
+            st.read_ahead_checked += n_read;
+            st.read_ahead_used    += n_used_ahead;
+            // large batches select most experts, so only the decode and verify ubatches steer the cap
+            if (prefetch_adapt && small_ubatch) {
+                l.prefetch_ctl.observe(n_read, n_used_ahead, prefetch_ceiling(g));
+            }
+            l.experts_read_ahead.clear();
+        }
         if (has_cpu) {
             int32_t * cpu_map = (int32_t *) l.cpu_map->data;
             for (int32_t e : l.cpu_experts) {
@@ -1608,11 +1638,18 @@ struct llama_moe_cache::impl {
         std::vector<moe_cache_reader::range> pf_uploads;
         if (predict != nullptr && prefetch) {
             const int32_t il_next = il + 1;
-            const int32_t cap = prefetch_cap > 0 ? prefetch_cap : std::min<int32_t>(4, std::max<int32_t>(1, g.lru.n_slots/2));
+            const int32_t ceiling = prefetch_ceiling(g);
+            const int32_t cap = prefetch_adapt ? layers[il_next].prefetch_ctl.current(prefetch_start, ceiling) : ceiling;
             std::vector<int32_t> predicted;
             moe_cache_predict_topk(predict_logits.data(), predict_logits.size() / (size_t) n_tokens, n_tokens, n_used, cap, predicted);
             if (!predicted.empty() && g.lru.plan_prefetch(il_next, predicted.data(), predicted.size(), n_used, pf_fills) && !pf_fills.empty()) {
                 stage_fills(layers[il_next], pf_fills, pf_uploads);
+                auto & pending = layers[il_next].experts_read_ahead;
+                for (const auto & f : pf_fills) {
+                    if (std::find(pending.begin(), pending.end(), f.expert) == pending.end()) {
+                        pending.push_back(f.expert);
+                    }
+                }
             }
         }
 
@@ -1625,7 +1662,6 @@ struct llama_moe_cache::impl {
             uploads.clear();
         }
 
-        stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
         // log while the model runs, not only at unload, so a device test can read the hit rate.
         // copy() runs once per cached layer per ubatch: about 100 decode tokens on a 40-layer model.
         if (++stats_calls >= 4096) {
@@ -1650,11 +1686,29 @@ struct llama_moe_cache::impl {
             if (n == 0) {
                 return;
             }
-            LLAMA_LOG_INFO("llama_moe_cache: %s: hits = %zu, misses = %zu (%zu on the CPU), hit rate = %.2f%%, uploaded = %.2f MiB, read ahead = %zu\n",
-                name, st.hits, st.misses, st.cpu, 100.0*st.hits/n, st.bytes/1024.0/1024.0, st.read_ahead);
+            LLAMA_LOG_INFO("llama_moe_cache: %s: hits = %zu, misses = %zu (%zu on the CPU), hit rate = %.2f%%, uploaded = %.2f MiB, read ahead = %zu, used = %zu of %zu (%.1f%%)\n",
+                name, st.hits, st.misses, st.cpu, 100.0*st.hits/n, st.bytes/1024.0/1024.0, st.read_ahead,
+                st.read_ahead_used, st.read_ahead_checked, st.read_ahead_checked > 0 ? 100.0*st.read_ahead_used/st.read_ahead_checked : 0.0);
         };
         log("ubatch <= 8", stats_small);
         log("ubatch  > 8", stats_large);
+        if (prefetch && prefetch_adapt) {
+            // the adaptive caps of the cached layers, so a device log shows where they settled
+            int32_t lo = INT32_MAX, hi = 0;
+            double sum = 0.0;
+            size_t n_layers = 0;
+            for (const auto & lay : layers) {
+                if (lay.ig >= 0 && lay.prefetch_ctl.cap > 0) {
+                    lo = std::min(lo, lay.prefetch_ctl.cap);
+                    hi = std::max(hi, lay.prefetch_ctl.cap);
+                    sum += lay.prefetch_ctl.cap;
+                    n_layers++;
+                }
+            }
+            if (n_layers > 0) {
+                LLAMA_LOG_INFO("llama_moe_cache: adaptive read-ahead cap: min %d, mean %.1f, max %d over %zu layers\n", lo, sum/n_layers, hi, n_layers);
+            }
+        }
         if (stats_copy.hits > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
         }
