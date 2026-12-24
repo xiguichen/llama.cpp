@@ -226,26 +226,3 @@ Do not switch LlamaServer to the fork until the iOS path is built and measured.
    capture a device trace (LlamaServer's *Record MoE routing trace* toggle writes `Documents/moe-traces/`), run
    the replay, and measure read throughput at 340 KiB vs 1 MiB on the device before writing a repack tool and
    the loader change (the banks stay per tensor, so a fused read still needs three uploads).
-
-### Slot policy replay
-
-`python scripts/moe-cache-tune.py --compare-policies 2160.64453125 trace.mct ...` reports
-target demand uploads in MiB per routed token. Each trace starts cold; no CPU share or
-predicted reads. The fractional MiB matches the 2,265,600,000 byte iOS budget (1,365
-and 910 slots on the two Qwen4 groups). `baseline` uses age / 2^class, `decay` refreshes
-the candidate class at eviction, and `hot` uses age / 2^(1.5 * class). MCT1 has actual
-routes, not prediction logits. Across 13 iPhone samples, demand bytes rose 0.22% for
-`decay` and 0.76% for `hot`. Keep `decay` replay-only and the original default.
-
-Two independent launch environment flags (both default off, logged at context creation):
-
-- `LLAMA_MOE_CACHE_FAVOR_HOT=1` selects `hot`. It reduced demand bytes on the 200K
-  sample but not across the other 12 samples in aggregate.
-- `LLAMA_MOE_CACHE_PREFETCH_GUARD=1` stops speculative fills before displacing an expert
-  with current CRF >= 2 when the next layer's smoothed precision is below 60%. Every
-  eighth low-precision round allows a probe. Only applies to adaptive read-ahead on
-  small batches. Demand fills, unused slots and unused predictions are not blocked.
-
-Next: run baseline vs guard alone on the same phone and prompts before changing defaults.
-Native planner tests cover eviction, pin cleanup, guard bypass and recovery probes;
-device speed is unmeasured.

@@ -932,7 +932,6 @@ struct llama_moe_cache::impl {
     bool    prefetch     = false; // read the predicted experts of the next layer ahead of their demand plan
     int32_t prefetch_cap = 0;     // max experts read ahead per layer and window, 0 = default
     bool    prefetch_adapt = true; // adapt the cap of each layer to its read-ahead precision, LLAMA_MOE_CACHE_PREFETCH_ADAPT=0 to fix it
-    bool    prefetch_guard = false;
     static constexpr int32_t prefetch_start = 4; // adaptive cap of a layer before its first observation
 
     // the most experts read ahead per layer: prefetch_cap if set, else the earlier fixed default
@@ -979,11 +978,6 @@ struct llama_moe_cache::impl {
         if (const char * adapt = getenv("LLAMA_MOE_CACHE_PREFETCH_ADAPT")) {
             prefetch_adapt = atoi(adapt) != 0;
         }
-        const char * hot = getenv("LLAMA_MOE_CACHE_FAVOR_HOT");
-        const bool favor_hot = hot && atoi(hot) != 0;
-        const char * guard = getenv("LLAMA_MOE_CACHE_PREFETCH_GUARD");
-        prefetch_guard = prefetch_adapt && guard && atoi(guard) != 0;
-        LLAMA_LOG_INFO("%s: MoE favor hot = %d, prefetch guard = %d\n", __func__, favor_hot, prefetch_guard);
 
         // an MTP model has trunk layers and nextn layers, and a context only runs one of them:
         // the default context runs the trunk and extracts the nextn input hidden state, the MTP
@@ -1118,7 +1112,6 @@ struct llama_moe_cache::impl {
                 continue;
             }
             g.lru.init(model.layers.size(), n_expert, g.n_slots);
-            g.lru.favor_hot = favor_hot;
             size_t n_scales = 0;
             for (const auto & rows : g.scale_rows) {
                 n_scales += std::count_if(rows.begin(), rows.end(), [](int64_t r) { return r > 0; });
@@ -1649,8 +1642,7 @@ struct llama_moe_cache::impl {
             const int32_t cap = prefetch_adapt ? layers[il_next].prefetch_ctl.current(prefetch_start, ceiling) : ceiling;
             std::vector<int32_t> predicted;
             moe_cache_predict_topk(predict_logits.data(), predict_logits.size() / (size_t) n_tokens, n_tokens, n_used, cap, predicted);
-            const bool guard = prefetch_guard && small_ubatch && layers[il_next].prefetch_ctl.guard_hot();
-            if (!predicted.empty() && g.lru.plan_prefetch(il_next, predicted.data(), predicted.size(), n_used, pf_fills, guard) && !pf_fills.empty()) {
+            if (!predicted.empty() && g.lru.plan_prefetch(il_next, predicted.data(), predicted.size(), n_used, pf_fills) && !pf_fills.empty()) {
                 stage_fills(layers[il_next], pf_fills, pf_uploads);
                 auto & pending = layers[il_next].experts_read_ahead;
                 for (const auto & f : pf_fills) {
