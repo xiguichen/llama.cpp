@@ -5,6 +5,7 @@
 # routing through a copy of the cache logic (src/llama-moe-cache.cpp) to predict other sizes and shares.
 
 import argparse
+import csv
 import json
 import logging
 import math
@@ -140,7 +141,8 @@ class ClassLRU:
     N_CLASS = 8
     CRF_HALF_LIFE = 128.0  # tokens
 
-    def __init__(self, layers, n_expert, n_slots):
+    def __init__(self, layers, n_expert, n_slots, policy="baseline"):
+        self.policy = policy
         self.n_expert = n_expert
         self.n_slots = n_slots
         self.slot_map = {il: [n_slots] * n_expert for il in layers}
@@ -207,7 +209,11 @@ class ClassLRU:
             key = self.key_of[s]
             if key < 0:
                 return s  # unused slot
-            score = math.ldexp(float(self.clock[key // self.n_expert] - self.last_use[key]), -c)  # age/2^class
+            layer = key // self.n_expert
+            if self.policy == "decay" and c:
+                c = min(c, int(f32(math.log2(max(1.0, self.decayed_crf(layer, key))))))
+            age = self.clock[layer] - self.last_use[key]
+            score = age * 2.0**(-1.5*c) if self.policy == "hot" else math.ldexp(float(age), -c)
             if score > res_score:
                 res, res_score = s, score
         if res < 0:
@@ -281,7 +287,7 @@ class ClassLRU:
         return len(misses), n_cpu_done
 
 
-def replay(trace, size_mib, share, skip_tokens):
+def replay(trace, size_mib, share, skip_tokens, policy="baseline"):
     """GiB of experts uploaded and computed on the CPU per token, after skip_tokens"""
     n_layer, n_expert_used, groups, records = trace
     share = f32(share)
@@ -290,7 +296,7 @@ def replay(trace, size_mib, share, skip_tokens):
     caches, group_of = [], {}
     for ig, g in enumerate(groups):
         n = n_slots_of(g, size_mib, n_zero, n_expert_used)
-        caches.append(ClassLRU(g.layers, g.n_expert, n) if n > 0 else None)
+        caches.append(ClassLRU(g.layers, g.n_expert, n, policy) if n > 0 else None)
         group_of.update((il, ig) for il in g.layers)
 
     first = min(il for il, _, _ in records)
@@ -617,12 +623,29 @@ def tune(cmd, out, max_mib):
 
 def main():
     ap = argparse.ArgumentParser(description="picks --moe-cache-mib and --moe-cache-cpu-share for a llama-server command",
-                                 usage="%(prog)s [--max-mib N] [--out DIR] [--markdown] -- llama-server -m model.gguf -cmoe [args]")
+                                 usage="%(prog)s [--max-mib N] [--out DIR] [--markdown] -- llama-server -m model.gguf -cmoe [args]\n"
+                                       "       %(prog)s --compare-policies MIB TRACE [TRACE ...]")
+    ap.add_argument("--compare-policies", type=float, metavar="MIB", help="compare demand uploads at MIB for the following trace files")
     ap.add_argument("--max-mib", type=int, help="largest cache in MiB (default: what fits)")
     ap.add_argument("--out", default="moe-cache-tune", help="run directory, reused for the same command (default: moe-cache-tune)")
     ap.add_argument("--markdown", action="store_true", help="Markdown tables")
     ap.add_argument("cmd", nargs=argparse.REMAINDER, help="llama-server command")
     args = ap.parse_args()
+    if args.compare_policies is not None:
+        if not math.isfinite(args.compare_policies) or args.compare_policies <= 0 or not args.cmd:
+            ap.error("--compare-policies requires positive MiB and at least one trace")
+        writer = csv.writer(sys.stdout, lineterminator="\n")
+        writer.writerow(["trace", "baseline_MiB_per_token", "decay_MiB_per_token", "hot_MiB_per_token"])
+        for path in args.cmd:
+            try:
+                trace = read_trace(path)
+            except struct.error:
+                ap.error(f"{path}: incomplete routing trace")
+            if not trace[3]:
+                ap.error(f"{path}: no routing records")
+            values = [replay(trace, args.compare_policies, 0, 0, p)[0]*1024 for p in ("baseline", "decay", "hot")]
+            writer.writerow([path, *values])
+        return
     cmd = args.cmd[1:] if args.cmd[:1] == ["--"] else args.cmd
     if not cmd:
         ap.error("pass the llama-server command after --")

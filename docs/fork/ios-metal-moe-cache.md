@@ -226,3 +226,13 @@ Do not switch LlamaServer to the fork until the iOS path is built and measured.
    capture a device trace (LlamaServer's *Record MoE routing trace* toggle writes `Documents/moe-traces/`), run
    the replay, and measure read throughput at 340 KiB vs 1 MiB on the device before writing a repack tool and
    the loader change (the banks stay per tensor, so a fused read still needs three uploads).
+
+### Slot policy replay
+
+`python scripts/moe-cache-tune.py --compare-policies 2160.64453125 trace.mct ...` reports
+target demand uploads in MiB per routed token. Each trace starts cold; no CPU share or
+predicted reads. The fractional MiB matches the 2,265,600,000 byte iOS budget (1,365
+and 910 slots on the two Qwen4 groups). `baseline` uses age / 2^class, `decay` refreshes
+the candidate class at eviction, and `hot` uses age / 2^(1.5 * class). MCT1 has actual
+routes, not prediction logits. Next: validate the preferred policy in the native planner
+and measure read-ahead separately on device.
