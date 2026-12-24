@@ -58,6 +58,12 @@ struct moe_cache_prefetch_ctl {
     static constexpr float shrink_at = 0.3f;
 
     float   precision = 0.5f;
+    uint32_t guarded_rounds = 0;
+
+    bool guard_hot() {
+        // Allow probes so that a layer with only hot victims can recover its precision.
+        return precision < grow_at && (++guarded_rounds % 8 != 0);
+    }
     int32_t cap       = 0; // 0 until the first current()
 
     int32_t current(int32_t start, int32_t ceiling) {
@@ -95,6 +101,7 @@ struct moe_cache_lru {
 
     int32_t n_expert = 0;
     int32_t n_slots  = 0;
+    bool favor_hot = false;
     int32_t empty    = 0; // slot of the experts that are not cached
 
     // [n_layer] data of the slot maps, the experts at slot n_slots or later are not cached
@@ -304,7 +311,10 @@ struct moe_cache_lru {
                 return s; // unused slot
             }
             const int64_t age   = clock[key_layer(key)] - last_use[key];
-            const double  score = std::ldexp((double) age, -c); // age/2^class
+            // Extra half bit of protection per class, without pow() in the victim loop.
+            const double score = favor_hot
+                ? std::ldexp((double) age, -(3*c/2)) * (c % 2 ? 0.7071067811865476 : 1.0)
+                : std::ldexp((double) age, -c);
             if (score > res_score) {
                 res       = s;
                 res_score = score;
@@ -457,7 +467,8 @@ struct moe_cache_lru {
     // n_reserve slots stay free for the next demand plan(), so that it can always make progress
     // a prediction does not update the CRF: it is not a use, and a wrong prediction is evicted first
     // returns false if layer il already has a prediction, or if it is not a cached layer
-    bool plan_prefetch(int32_t il, const int32_t * experts, size_t n_experts, int32_t n_reserve, std::vector<fill> & fills) {
+    bool plan_prefetch(int32_t il, const int32_t * experts, size_t n_experts, int32_t n_reserve, std::vector<fill> & fills,
+            bool guard_hot = false) {
         fills.clear();
         if (il < 0 || il >= (int32_t) prefetch_pending.size() || prefetch_pending[il] || slot_map[il] == nullptr) {
             return false;
@@ -485,6 +496,10 @@ struct moe_cache_lru {
             }
             s = victim(-1, true, false);
             if (s < 0) {
+                break;
+            }
+            const int32_t key = key_of[s];
+            if (guard_hot && key >= 0 && !cold[s] && decayed_crf(key_layer(key), key) >= 2.0f) {
                 break;
             }
             if (key_of[s] >= 0) {

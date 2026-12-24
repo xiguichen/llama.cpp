@@ -103,6 +103,40 @@ static bool test_basic() {
     return true;
 }
 
+static bool test_hot_policies() {
+    size_t hit = 0;
+    for (bool hot : { false, true }) {
+        harness h(1, 4, 3);
+        h.lru.favor_hot = hot;
+        for (int e : { 0, 0, 0, 2, 2, 1, 2, 3 }) {
+            REQUIRE(h.demand(0, {e}, hit));
+        }
+        // Expert 0 (class 1, age 5) competes with expert 1 (class 0, age 2).
+        REQUIRE(h.slot_storage[0][hot ? 1 : 0] == h.lru.empty);
+        REQUIRE(h.check_invariants());
+    }
+    moe_cache_prefetch_ctl ctl;
+    for (int i = 1; i <= 8; ++i) {
+        REQUIRE(ctl.guard_hot() == (i != 8));
+    }
+    ctl.precision = moe_cache_prefetch_ctl::grow_at;
+    REQUIRE(!ctl.guard_hot());
+    harness h(2, 4, 2);
+    for (int i = 0; i < 3; ++i) {
+        REQUIRE(h.demand(1, {0}, hit));
+    }
+    REQUIRE(h.demand(0, {0}, hit));
+    const int32_t predicted = 1;
+    REQUIRE(h.lru.plan_prefetch(1, &predicted, 1, 1, h.fills, true));
+    REQUIRE(h.fills.empty() && h.lru.n_pinned == 0);
+    REQUIRE(h.demand(1, {0}, hit) && hit == 1);
+    REQUIRE(h.demand(0, {0}, hit));
+    REQUIRE(h.prefetch(1, {1}, 1) && h.fills.size() == 1);
+    REQUIRE(h.demand(1, {1}, hit) && hit == 1);
+    REQUIRE(h.check_invariants());
+    return true;
+}
+
 static bool test_prefetch() {
     harness h(2, 8, 8);
     size_t hit = 0;
@@ -336,6 +370,7 @@ static bool test_random() {
 int main() {
     const bool ok =
         test_basic() &&
+        test_hot_policies() &&
         test_prefetch() &&
         test_reserve() &&
         test_active_layer() &&
